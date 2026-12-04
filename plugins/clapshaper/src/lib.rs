@@ -68,16 +68,16 @@ fn ms(name: &str, default: f32, min: f32, max: f32) -> FloatParam {
 impl Default for ClapShaperParams {
     fn default() -> Self {
         ClapShaperParams {
-            editor_state: ViziaState::new(|| (380, 858)),
+            editor_state: ViziaState::new(|| (380, 900)),
             on: BoolParam::new("On", true),
             thr: db("Trigger within", 12.0, 3.0, 40.0),
             key: BoolParam::new("Trigger from sidechain", false),
-            body_db: db("Body lift", 8.0, 0.0, 12.0),
-            body_side_db: db("Body sides lift", 8.0, 0.0, 18.0),
+            body_db: db("Body", 8.0, 0.0, 12.0),
+            body_side_db: db("Width", 8.0, 0.0, 18.0),
             body_from: ms("Body from", 20.0, 5.0, 100.0),
             body_to: ms("Body to", 95.0, 20.0, 300.0),
             lean_db: db("Lean", 0.0, 0.0, 6.0),
-            tone_db: db("Left/right tone split", 0.0, -6.0, 6.0),
+            tone_db: db("Left/right split", 0.0, -6.0, 6.0),
             centre_db: db("Tail to centre", 4.0, 0.0, 9.0),
             push_db: db("Push", 0.0, 0.0, 12.0),
             push_from: ms("Push from", 23.0, 5.0, 100.0),
@@ -198,27 +198,28 @@ impl Plugin for ClapShaper {
                     .height(Pixels(44.0));
                 Label::new(cx, "Last on the clap's bus, before the drum clip.").height(Pixels(26.0));
                 row(cx, "On", |p| &p.on);
+                Label::new(cx, "MAIN").height(Pixels(26.0)).top(Pixels(8.0));
+                row(cx, "Body", |p| &p.body_db);
+                row(cx, "Width", |p| &p.body_side_db);
+                row(cx, "Push into the clip", |p| &p.push_db);
+                row(cx, "Tail dip", |p| &p.tail_db);
+                row(cx, "Left/right split", |p| &p.tone_db);
+                Label::new(cx, "FINE: trigger").height(Pixels(26.0)).top(Pixels(14.0));
                 row(cx, "Trigger within", |p| &p.thr);
                 row(cx, "Trigger from sidechain", |p| &p.key);
-                Label::new(cx, "Body (150 Hz to 1.5 kHz)").height(Pixels(26.0)).top(Pixels(8.0));
-                row(cx, "Lift centre by", |p| &p.body_db);
-                row(cx, "Lift sides by", |p| &p.body_side_db);
+                Label::new(cx, "FINE: body (150 Hz to 1.5 kHz)").height(Pixels(26.0)).top(Pixels(8.0));
                 row(cx, "From", |p| &p.body_from);
                 row(cx, "To", |p| &p.body_to);
-                Label::new(cx, "Push (everything, into the clip)").height(Pixels(26.0)).top(Pixels(8.0));
-                row(cx, "Push by", |p| &p.push_db);
+                Label::new(cx, "FINE: push").height(Pixels(26.0)).top(Pixels(8.0));
                 row(cx, "From", |p| &p.push_from);
                 row(cx, "To", |p| &p.push_to);
-                Label::new(cx, "Lean (starts left, ends right)").height(Pixels(26.0)).top(Pixels(8.0));
-                row(cx, "Lean by", |p| &p.lean_db);
-                Label::new(cx, "Left/right tone (clap body only)").height(Pixels(26.0)).top(Pixels(8.0));
-                row(cx, "Left mids, right highs", |p| &p.tone_db);
-                Label::new(cx, "Tail").height(Pixels(26.0)).top(Pixels(8.0));
-                row(cx, "Dip by (minus lifts)", |p| &p.tail_db);
+                Label::new(cx, "FINE: tail").height(Pixels(26.0)).top(Pixels(8.0));
                 row(cx, "From", |p| &p.tail_from);
                 row(cx, "To", |p| &p.tail_to);
                 row(cx, "Above", |p| &p.split);
                 row(cx, "To centre by", |p| &p.centre_db);
+                Label::new(cx, "FINE: lean (starts left, ends right)").height(Pixels(26.0)).top(Pixels(8.0));
+                row(cx, "Lean by", |p| &p.lean_db);
                 Label::new(
                     cx,
                     Data::status.map(|s| {

@@ -27,6 +27,13 @@ pub struct ClapSpaceParams {
     pub on: BoolParam,
     #[id = "job"]
     pub job: EnumParam<Job>,
+    /// Growls only: two controls ("Duck", "Back by") set the six fine ones.
+    #[id = "easy"]
+    pub easy: BoolParam,
+    #[id = "amount"]
+    pub amount: FloatParam,
+    #[id = "length"]
+    pub length: FloatParam,
     #[id = "thr"]
     pub thr: FloatParam,
     #[id = "before"]
@@ -68,9 +75,15 @@ fn ms(name: &str, default: f32, min: f32, max: f32) -> FloatParam {
 impl Default for ClapSpaceParams {
     fn default() -> Self {
         ClapSpaceParams {
-            editor_state: ViziaState::new(|| (380, 622)),
+            editor_state: ViziaState::new(|| (380, 760)),
             on: BoolParam::new("On", true),
             job: EnumParam::new("Job", Job::Growls),
+            easy: BoolParam::new("Easy", false),
+            amount: db("Duck", EASY_REF_DEPTH_DB, 0.0, 36.0),
+            length: FloatParam::new("Back by", EASY_REF_LENGTH_MS, FloatRange::Linear { min: 200.0, max: 900.0 })
+                .with_unit(" ms")
+                .with_step_size(5.0)
+                .with_value_to_string(formatters::v2s_f32_rounded(0)),
             thr: db("Trigger within", 12.0, 3.0, 40.0),
             before: FloatParam::new("Down before clap", 40.0, FloatRange::Linear { min: 0.0, max: 58.0 })
                 .with_unit(" ms")
@@ -92,8 +105,27 @@ impl Default for ClapSpaceParams {
     }
 }
 
+/// The growl settings the Easy controls stand for at their defaults: the values the template was tuned to
+/// (24 dB until 250 ms, then 9.5 dB down until 375 ms, then 3.5 dB down until 505 ms).
+pub const EASY_REF_DEPTH_DB: f32 = 24.0;
+pub const EASY_REF_LENGTH_MS: f32 = 505.0;
+
+/// What "Duck" and "Back by" mean: (depth, back, soft1, soft1 until, soft2, soft2 until). The shape of the
+/// tuned setting is kept and scaled: "Duck" scales the three levels, "Back by" the three times, so the
+/// growls are fully back at "Back by".
+pub fn easy_growls(amount_db: f32, length_ms: f32) -> (f32, f32, f32, f32, f32, f32) {
+    let a = amount_db.max(0.0) / EASY_REF_DEPTH_DB;
+    let l = length_ms.max(1.0) / EASY_REF_LENGTH_MS;
+    (amount_db.max(0.0), 250.0 * l, 9.5 * a, 375.0 * l, 3.5 * a, 505.0 * l)
+}
+
 impl ClapSpaceParams {
     pub fn settings(&self) -> SpaceSettings {
+        let (depth, back, soft1, soft1_to, soft2, soft2_to) = if self.easy.value() && self.job.value() == Job::Growls {
+            easy_growls(self.amount.value(), self.length.value())
+        } else {
+            (self.depth.value(), self.back.value(), self.soft1.value(), self.soft1_to.value(), self.soft2.value(), self.soft2_to.value())
+        };
         SpaceSettings {
             role: if !self.on.value() {
                 SpaceRole::Off
@@ -106,12 +138,12 @@ impl ClapSpaceParams {
             thr_db: self.thr.value(),
             split_hz: self.split.value(),
             before_ms: self.before.value(),
-            depth_db: self.depth.value(),
-            back_ms: self.back.value(),
-            soft1_db: self.soft1.value(),
-            soft1_until_ms: self.soft1_to.value(),
-            soft2_db: self.soft2.value(),
-            soft2_until_ms: self.soft2_to.value(),
+            depth_db: depth,
+            back_ms: back,
+            soft1_db: soft1,
+            soft1_until_ms: soft1_to,
+            soft2_db: soft2,
+            soft2_until_ms: soft2_to,
             sub_hold_ms: self.sub_hold.value(),
             sub_back_ms: self.sub_back.value(),
             ..SpaceSettings::default()
@@ -200,9 +232,14 @@ impl Plugin for ClapSpace {
                 Label::new(cx, "Put the clap on the sidechain.").height(Pixels(26.0));
                 row(cx, "On", |p| &p.on);
                 row(cx, "Job", |p| &p.job);
+                Label::new(cx, "MAIN (growls, when Easy is on)").height(Pixels(26.0)).top(Pixels(8.0));
+                row(cx, "Easy", |p| &p.easy);
+                row(cx, "Duck", |p| &p.amount);
+                row(cx, "Back by", |p| &p.length);
+                Label::new(cx, "FINE: trigger").height(Pixels(26.0)).top(Pixels(14.0));
                 row(cx, "Trigger within", |p| &p.thr);
                 row(cx, "Down before clap", |p| &p.before);
-                Label::new(cx, "Growls").height(Pixels(26.0)).top(Pixels(8.0));
+                Label::new(cx, "FINE: growls (used when Easy is off)").height(Pixels(26.0)).top(Pixels(8.0));
                 row(cx, "Duck by", |p| &p.depth);
                 row(cx, "Back at", |p| &p.back);
                 row(cx, "Then softer by", |p| &p.soft1);
@@ -210,7 +247,7 @@ impl Plugin for ClapSpace {
                 row(cx, "then softer by", |p| &p.soft2);
                 row(cx, "until", |p| &p.soft2_to);
                 row(cx, "Above", |p| &p.split);
-                Label::new(cx, "Sub").height(Pixels(26.0)).top(Pixels(8.0));
+                Label::new(cx, "Sub (when Job is Sub)").height(Pixels(26.0)).top(Pixels(8.0));
                 row(cx, "Down until", |p| &p.sub_hold);
                 row(cx, "Full at", |p| &p.sub_back);
                 Label::new(
@@ -276,6 +313,31 @@ impl ClapPlugin for ClapSpace {
 impl Vst3Plugin for ClapSpace {
     const VST3_CLASS_ID: [u8; 16] = *b"OGIIClapSpace001";
     const VST3_SUBCATEGORIES: &'static [Vst3SubCategory] = &[Vst3SubCategory::Fx, Vst3SubCategory::Dynamics];
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn easy_defaults_are_the_tuned_setting() {
+        assert_eq!(easy_growls(24.0, 505.0), (24.0, 250.0, 9.5, 375.0, 3.5, 505.0));
+    }
+
+    #[test]
+    fn easy_scales_levels_and_times_separately() {
+        let (d, b, s1, t1, s2, t2) = easy_growls(12.0, 404.0);
+        assert!((d - 12.0).abs() < 1e-4 && (s1 - 4.75).abs() < 1e-4 && (s2 - 1.75).abs() < 1e-4);
+        assert!((b - 200.0).abs() < 1e-3 && (t1 - 300.0).abs() < 1e-3 && (t2 - 404.0).abs() < 1e-3);
+        assert_eq!(easy_growls(0.0, 505.0).0, 0.0);
+    }
+
+    #[test]
+    fn easy_off_or_sub_job_leaves_the_fine_settings_in_charge() {
+        let p = ClapSpaceParams::default();
+        let s = p.settings();
+        assert_eq!((s.depth_db, s.back_ms, s.soft1_db, s.soft2_db), (24.0, 250.0, 0.0, 0.0));
+    }
 }
 
 nih_export_clap!(ClapSpace);

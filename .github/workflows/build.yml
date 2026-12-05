@@ -115,7 +115,7 @@ jobs:
           gh release upload builds "build-info-${{ matrix.name }}.txt" --clobber
       - name: Publish branch builds to the rolling "builds-test" release
         # Same as above for any other branch, so a test build can be fetched without touching the master build.
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/') && github.ref != 'refs/heads/master'
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && startsWith(github.ref, 'refs/heads/') && github.ref != 'refs/heads/master'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

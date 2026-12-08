@@ -72,6 +72,8 @@ impl BusSlot {
 static DRUMS: BusSlot = BusSlot::new();
 static GROWLS: BusSlot = BusSlot::new();
 static SUB: BusSlot = BusSlot::new();
+/// The sub as a copy with the kick on its sidechain reads it.
+static KICK: BusSlot = BusSlot::new();
 
 fn clock_ms() -> u64 {
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
@@ -90,12 +92,16 @@ pub enum Bus {
     /// growls, below as the sub.
     #[name = "Growls + Sub bus"]
     Bed,
+    /// An extra copy on the sub track with the kick (not the clap) on its sidechain: reads how far the sub
+    /// is down while the kick sounds.
+    #[name = "Sub, kick on the sidechain"]
+    SubKick,
 }
 
 #[derive(Params)]
 pub struct BudgetParams {
     // a new key: the window grew, and a size saved by the older version would cut it off
-    #[persist = "editor-state-2"]
+    #[persist = "editor-state-3"]
     editor_state: Arc<ViziaState>,
     #[id = "bus"]
     pub bus: EnumParam<Bus>,
@@ -123,6 +129,9 @@ pub struct BudgetParams {
     /// How much of the clap body may be lost in mono.
     #[id = "mono_max"]
     pub mono_max: FloatParam,
+    /// How far the sub has to be down while the kick sounds, against its own level later in the bar.
+    #[id = "k_under"]
+    pub k_under: FloatParam,
 }
 
 fn db(name: &str, default: f32, min: f32, max: f32) -> FloatParam {
@@ -135,7 +144,7 @@ fn db(name: &str, default: f32, min: f32, max: f32) -> FloatParam {
 impl Default for BudgetParams {
     fn default() -> Self {
         BudgetParams {
-            editor_state: ViziaState::new(|| (760, 690)),
+            editor_state: ViziaState::new(|| (760, 746)),
             bus: EnumParam::new("This is", Bus::Drums),
             thr: db("Trigger within", 12.0, 3.0, 40.0),
             trim: db("Level change after this", 0.0, -24.0, 24.0),
@@ -151,6 +160,9 @@ impl Default for BudgetParams {
             margin: db("Clap above the growls, at least", 6.0, 0.0, 20.0),
             // the reference clap loses 2.1 dB in mono; the wider one that sat back lost 2.5
             mono_max: db("Clap lost in mono, at most", 2.4, 0.0, 12.0),
+            // the template holds the sub 24 dB down until the kick is over; at full level on the kick's tail
+            // it read 6 dB down
+            k_under: db("Sub down while the kick sounds, at least", 12.0, 0.0, 60.0),
         }
     }
 }
@@ -190,10 +202,11 @@ const R_G_BEFORE: usize = 3;
 const R_S_UNDER: usize = 4;
 const R_S_REST: usize = 5;
 const R_MONO: usize = 6;
+const R_K_UNDER: usize = 7;
 /// The line at the top: everything together.
-const R_ALL: usize = 7;
-const NROWS: usize = 8;
-const NAMES: [&str; 7] = [
+const R_ALL: usize = 8;
+const NROWS: usize = 9;
+const NAMES: [&str; 8] = [
     "growls over the clap",
     "growls right after the clap",
     "growls in the rest of the bar",
@@ -201,6 +214,7 @@ const NAMES: [&str; 7] = [
     "sub under the clap",
     "sub in the rest of the bar",
     "clap too wide",
+    "sub on the kick",
 ];
 
 fn state_of(left: f32) -> u8 {
@@ -261,6 +275,14 @@ fn rows(p: &BudgetParams) -> Vec<RowView> {
             RowView { now: format!("{lost:.1} dB lost"), left: left_text(left, "TOO WIDE"), state: state_of(left) }
         }
         None => RowView { now: String::from("-"), left: String::from("no clap level"), state: 0 },
+    };
+    r[R_K_UNDER] = match (KICK.get(&KICK.during, now), KICK.get(&KICK.rest, now)) {
+        (Some(d), Some(full)) => {
+            let down = full - d;
+            let left = down - p.k_under.value();
+            RowView { now: format!("{down:.1} dB down"), left: left_text(left, "SUB ON THE KICK"), state: state_of(left) }
+        }
+        _ => RowView { now: String::from("-"), left: String::from("no reading"), state: 0 },
     };
     let list = |state: u8| -> String {
         let mut names: Vec<&str> = Vec::new();
@@ -473,11 +495,13 @@ impl Plugin for Budget {
                 Label::new(cx, "Sub").height(Pixels(22.0)).top(Pixels(4.0));
                 line(cx, R_S_UNDER, "under the clap", |p| &p.s_under);
                 line(cx, R_S_REST, "rest of the bar", |p| &p.s_rest);
+                line(cx, R_K_UNDER, "down while the kick sounds", |p| &p.k_under);
                 Label::new(cx, "Clap width").height(Pixels(22.0)).top(Pixels(4.0));
                 line(cx, R_MONO, "clap body lost in mono", |p| &p.mono_max);
 
                 Label::new(cx, "Setup: one copy last on the drums, one on the growl + sub bus after its clip,").height(Pixels(20.0)).top(Pixels(12.0));
-                Label::new(cx, "the clap on the sidechain of both. Any copy shows the whole table.").height(Pixels(22.0));
+                Label::new(cx, "the clap on the sidechain of both. A third copy on the sub track with the kick on its").height(Pixels(20.0));
+                Label::new(cx, "sidechain fills the kick row. Any copy shows the whole table.").height(Pixels(22.0));
                 setting(cx, "This is", |p| &p.bus);
                 setting(cx, "Trigger within", |p| &p.thr);
                 setting(cx, "Level change after this", |p| &p.trim);
@@ -515,6 +539,7 @@ impl Plugin for Budget {
             Bus::Growls => (Role::Growls, &GROWLS),
             Bus::Sub => (Role::Sub, &SUB),
             Bus::Bed => (Role::Growls, &GROWLS),
+            Bus::SubKick => (Role::SubKick, &KICK),
         };
         if meter.role != role {
             meter.role = role;

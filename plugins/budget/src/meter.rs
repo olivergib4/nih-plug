@@ -22,6 +22,8 @@
 
 pub const HOP_MS: f32 = 10.0;
 pub const DURING_MS: f32 = 95.0;
+/// How long the kick is loud: the window the sub has to stay out of.
+pub const KICK_MS: f32 = 125.0;
 pub const AFTER_END_MS: f32 = 500.0;
 pub const BEFORE_MS: f32 = 60.0;
 /// Where the clap body starts (its first 30 ms are the attack).
@@ -43,6 +45,9 @@ pub enum Role {
     Sub,
     /// The part below 150 Hz of a bus that carries the growls and the sub together.
     Lows,
+    /// The sub, with the kick (not the clap) on the sidechain: `during` is the loudest 30 ms of the sub
+    /// while the kick sounds (30 to 125 ms after it starts), `rest` the sub's own level later in the bar.
+    SubKick,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -182,6 +187,8 @@ pub struct Meter {
     during_acc: f32,
     during_n: usize,
     during_done: bool,
+    /// The loudest 30 ms inside the `during` window (only reported by `SubKick`).
+    during_max: f32,
     after_max: f32,
     rest_max: f32,
     rest_fifo: [f32; 8],
@@ -237,6 +244,7 @@ impl Meter {
             during_acc: 0.0,
             during_n: 0,
             during_done: true,
+            during_max: 0.0,
             after_max: 0.0,
             rest_max: 0.0,
             rest_fifo: [0.0; 8],
@@ -271,7 +279,8 @@ impl Meter {
             return Readings::default();
         }
         Readings {
-            during: self.during.mean(),
+            // the sub under the kick: the worst of the last four kicks, so one bar with the sub on the kick shows
+            during: if self.role == Role::SubKick { self.during.max() } else { self.during.mean() },
             before: self.before.max(),
             after: self.after.max(),
             rest: self.rest.max(),
@@ -320,6 +329,7 @@ impl Meter {
         self.during_acc = 0.0;
         self.during_n = 0;
         self.during_done = false;
+        self.during_max = 0.0;
         self.after_max = 0.0;
         self.rest_max = 0.0;
         self.rest_fifo_n = 0;
@@ -337,12 +347,19 @@ impl Meter {
         }
         self.hops += 1;
         let t = self.hops as f32 * HOP_MS; // end of this hop, from the trigger
-        if t <= DURING_MS + 0.5 * HOP_MS {
+        let during_ms = if self.role == Role::SubKick { KICK_MS } else { DURING_MS };
+        if t <= during_ms + 0.5 * HOP_MS {
             self.during_acc += power;
             self.during_n += 1;
+            // three whole hops after the hit: nothing from before the kick counts
+            if self.hops >= 3 {
+                self.during_max = self.during_max.max(self.recent(3));
+            }
         } else if !self.during_done {
             self.during_done = true;
-            if self.during_n > 0 {
+            if self.role == Role::SubKick {
+                self.during.push(to_db(self.during_max));
+            } else if self.during_n > 0 {
                 self.during.push(to_db(self.during_acc / self.during_n as f32));
             }
             if self.body_n > 0 {
@@ -436,7 +453,7 @@ impl Meter {
                 r = r.clamp(-1.0, 1.0);
             }
             let (a, b) = (self.band[0].run(l), self.band[1].run(r));
-            let p = if self.role == Role::Sub { 0.5 * (l * l + r * r) } else { 0.5 * (a * a + b * b) };
+            let p = if self.role == Role::Sub || self.role == Role::SubKick { 0.5 * (l * l + r * r) } else { 0.5 * (a * a + b * b) };
             let (ma, mb) = (self.mid_lp[0].run(self.mid_hp[0].run(l)), self.mid_lp[1].run(self.mid_hp[1].run(r)));
             let m = 0.5 * (a + b);
             self.acc += p;
@@ -640,5 +657,33 @@ mod tests {
         let g = tone(n, 1000.0, |_| 0.25);
         let m = run(Role::Growls, &g, Some(&side));
         assert_eq!(m.triggers, hits);
+    }
+    #[test]
+    fn the_sub_is_read_while_the_kick_sounds() {
+        let n = ms(9000.0);
+        let period = 1714.0;
+        let kick = claps(n, 500.0, period, 0.8);
+        // a 50 Hz sub at -6 dB that is silent from 40 ms before each kick until `back` ms after it
+        let sub = |back: f32| {
+            tone(n, 50.0, move |t| {
+                let ph = (t - 500.0).rem_euclid(period);
+                if ph < back || ph > period - 40.0 {
+                    0.0
+                } else {
+                    0.5
+                }
+            })
+        };
+        // back after the kick is over: nothing of it inside the first 125 ms
+        let r = run(Role::SubKick, &sub(140.0), Some(&kick)).readings();
+        assert!((r.rest.unwrap() - (-6.0 - 3.0)).abs() < 0.5, "rest {:?}", r.rest);
+        assert!(r.during.unwrap() < -60.0, "during {:?}", r.during);
+        // back 80 ms after the kick starts: at full level while the kick still sounds
+        let r = run(Role::SubKick, &sub(80.0), Some(&kick)).readings();
+        assert!((r.during.unwrap() - (-6.0 - 3.0)).abs() < 1.0, "during {:?}", r.during);
+        // playing right up to the kick does not count (the test kicks land a sample or two early in the
+        // later bars, which leaves a trace of the sub: far under its level is what matters)
+        let r = run(Role::SubKick, &tone(n, 50.0, |t| if (t - 500.0).rem_euclid(1714.0) < 140.0 { 0.0 } else { 0.5 }), Some(&kick)).readings();
+        assert!(r.during.unwrap() < r.rest.unwrap() - 20.0, "during {:?}", r.during);
     }
 }

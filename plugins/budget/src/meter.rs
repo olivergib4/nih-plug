@@ -7,6 +7,15 @@
 //! * `after`: the loudest 30 ms between 95 and 500 ms after the hit,
 //! * `rest`: the loudest 30 ms from 500 ms after the hit until 60 ms before the next one.
 //!
+//! Three more readings feed the "clap above the growls" and "mono" rows:
+//!
+//! * `body_band` (drums): the clap body, 30 to 95 ms after the hit, between 400 Hz and 2.5 kHz,
+//! * `bed_band` (growls): the average level between 400 Hz and 2.5 kHz from 500 ms after the hit until
+//!   60 ms before the next one,
+//! * `mono_loss` (drums): how much of the clap body is lost when left and right are summed.
+//!
+//! These three are averages over the last four claps, not the loudest value.
+//!
 //! Drums and growls are measured above 150 Hz, the sub over the full band (`Lows`: below 150 Hz, for a
 //! bus that carries growls and sub together). The reported value of each
 //! window is the loudest of the last four claps (the mean for `during`), so one odd bar does not hide.
@@ -15,6 +24,11 @@ pub const HOP_MS: f32 = 10.0;
 pub const DURING_MS: f32 = 95.0;
 pub const AFTER_END_MS: f32 = 500.0;
 pub const BEFORE_MS: f32 = 60.0;
+/// Where the clap body starts (its first 30 ms are the attack).
+pub const BODY_FROM_MS: f32 = 30.0;
+/// The band the clap body lives in, and where the growls take room from it.
+pub const BAND_LO_HZ: f32 = 400.0;
+pub const BAND_HI_HZ: f32 = 2500.0;
 const RING: usize = 64;
 const KEEP: usize = 4;
 const FLOOR_DB: f32 = -120.0;
@@ -120,6 +134,12 @@ pub struct Readings {
     pub before: Option<f32>,
     pub after: Option<f32>,
     pub rest: Option<f32>,
+    /// Drums: the clap body (30 to 95 ms) between 400 Hz and 2.5 kHz.
+    pub body_band: Option<f32>,
+    /// Growls: the average between 400 Hz and 2.5 kHz for the rest of the bar.
+    pub bed_band: Option<f32>,
+    /// Drums: level of the clap body in mono minus its level in stereo (0 or below).
+    pub mono_loss: Option<f32>,
 }
 
 pub struct Meter {
@@ -133,6 +153,8 @@ pub struct Meter {
     /// levels are read as they leave that clip and not as they enter it.
     pub clip_after: bool,
     band: [Hp4; 2],
+    mid_hp: [Hp4; 2],
+    mid_lp: [Hp4; 2],
     det: Hp4,
     env: f32,
     env_rel: f32,
@@ -142,6 +164,8 @@ pub struct Meter {
     since: usize,
     retrig: usize,
     acc: f32,
+    acc_band: f32,
+    acc_mono: f32,
     acc_n: usize,
     ring: [f32; RING],
     ring_n: usize,
@@ -154,6 +178,17 @@ pub struct Meter {
     rest_max: f32,
     rest_fifo: [f32; 8],
     rest_fifo_n: usize,
+    body_band_acc: f32,
+    body_mono_acc: f32,
+    body_stereo_acc: f32,
+    body_n: usize,
+    bed_fifo: [f32; 8],
+    bed_fifo_n: usize,
+    bed_acc: f32,
+    bed_n: usize,
+    body_band: Last,
+    bed_band: Last,
+    mono_loss: Last,
     during: Last,
     before: Last,
     after: Last,
@@ -173,6 +208,8 @@ impl Meter {
             gain_after: 1.0,
             clip_after: false,
             band: if role == Role::Lows { [Hp4::low(sr, 150.0); 2] } else { [Hp4::new(sr, 150.0); 2] },
+            mid_hp: [Hp4::new(sr, BAND_LO_HZ); 2],
+            mid_lp: [Hp4::low(sr, BAND_HI_HZ); 2],
             det: Hp4::new(sr, 2000.0),
             env: 0.0,
             env_rel: (-1.0 / (0.005 * sr)).exp(),
@@ -181,6 +218,8 @@ impl Meter {
             since: usize::MAX,
             retrig: (0.3 * sr) as usize,
             acc: 0.0,
+            acc_band: 0.0,
+            acc_mono: 0.0,
             acc_n: 0,
             ring: [0.0; RING],
             ring_n: 0,
@@ -192,6 +231,17 @@ impl Meter {
             rest_max: 0.0,
             rest_fifo: [0.0; 8],
             rest_fifo_n: 0,
+            body_band_acc: 0.0,
+            body_mono_acc: 0.0,
+            body_stereo_acc: 0.0,
+            body_n: 0,
+            bed_fifo: [0.0; 8],
+            bed_fifo_n: 0,
+            bed_acc: 0.0,
+            bed_n: 0,
+            body_band: Last::new(),
+            bed_band: Last::new(),
+            mono_loss: Last::new(),
             during: Last::new(),
             before: Last::new(),
             after: Last::new(),
@@ -210,7 +260,15 @@ impl Meter {
         if self.since == usize::MAX || self.since > (4.0 * self.sr) as usize {
             return Readings::default();
         }
-        Readings { during: self.during.mean(), before: self.before.max(), after: self.after.max(), rest: self.rest.max() }
+        Readings {
+            during: self.during.mean(),
+            before: self.before.max(),
+            after: self.after.max(),
+            rest: self.rest.max(),
+            body_band: self.body_band.mean(),
+            bed_band: self.bed_band.mean(),
+            mono_loss: self.mono_loss.mean(),
+        }
     }
 
     /// Mean power of the last `n` finished hops.
@@ -228,6 +286,9 @@ impl Meter {
             if self.rest_max > 0.0 {
                 self.rest.push(to_db(self.rest_max));
             }
+            if self.bed_n > 0 {
+                self.bed_band.push(to_db(self.bed_acc / self.bed_n as f32));
+            }
         }
         // the last four finished hops: 40 to 50 ms, so a duck that starts 60 ms ahead is fully inside
         if self.ring_n >= 4 {
@@ -236,7 +297,16 @@ impl Meter {
         self.since = 0;
         self.hops = 0;
         self.acc = 0.0;
+        self.acc_band = 0.0;
+        self.acc_mono = 0.0;
         self.acc_n = 0;
+        self.body_band_acc = 0.0;
+        self.body_mono_acc = 0.0;
+        self.body_stereo_acc = 0.0;
+        self.body_n = 0;
+        self.bed_fifo_n = 0;
+        self.bed_acc = 0.0;
+        self.bed_n = 0;
         self.during_acc = 0.0;
         self.during_n = 0;
         self.during_done = false;
@@ -246,7 +316,9 @@ impl Meter {
         self.triggers = self.triggers.wrapping_add(1);
     }
 
-    fn on_hop(&mut self, power: f32) {
+    /// `power`: this bus above 150 Hz (the sub: full band), `band`: 400 Hz to 2.5 kHz, `mono`: above 150 Hz
+    /// with left and right summed.
+    fn on_hop(&mut self, power: f32, band: f32, mono: f32) {
         self.ring.rotate_right(1);
         self.ring[0] = power;
         self.ring_n = (self.ring_n + 1).min(RING);
@@ -263,6 +335,31 @@ impl Meter {
             if self.during_n > 0 {
                 self.during.push(to_db(self.during_acc / self.during_n as f32));
             }
+            if self.body_n > 0 {
+                let n = self.body_n as f32;
+                self.body_band.push(to_db(self.body_band_acc / n));
+                if self.body_stereo_acc > 1e-12 {
+                    self.mono_loss.push(to_db(self.body_mono_acc / n) - to_db(self.body_stereo_acc / n));
+                }
+            }
+        }
+        // the clap body: hops that end between 40 and 100 ms
+        if t > BODY_FROM_MS + 0.5 * HOP_MS && t <= DURING_MS + 0.5 * HOP_MS {
+            self.body_band_acc += band;
+            self.body_mono_acc += mono;
+            self.body_stereo_acc += power;
+            self.body_n += 1;
+        }
+        // the bed: everything after 500 ms, minus what turns out to lie in the last 60 ms before the next clap
+        if t > AFTER_END_MS {
+            let keep = (BEFORE_MS / HOP_MS) as usize;
+            if self.bed_fifo_n == keep {
+                self.bed_acc += self.bed_fifo[keep - 1];
+                self.bed_n += 1;
+            }
+            self.bed_fifo.rotate_right(1);
+            self.bed_fifo[0] = band;
+            self.bed_fifo_n = (self.bed_fifo_n + 1).min(keep);
         }
         let lvl30 = self.recent(3);
         if t >= DURING_MS + 30.0 && t <= AFTER_END_MS {
@@ -316,19 +413,22 @@ impl Meter {
                 l = l.clamp(-1.0, 1.0);
                 r = r.clamp(-1.0, 1.0);
             }
-            let p = if self.role == Role::Sub {
-                0.5 * (l * l + r * r)
-            } else {
-                let (a, b) = (self.band[0].run(l), self.band[1].run(r));
-                0.5 * (a * a + b * b)
-            };
+            let (a, b) = (self.band[0].run(l), self.band[1].run(r));
+            let p = if self.role == Role::Sub { 0.5 * (l * l + r * r) } else { 0.5 * (a * a + b * b) };
+            let (ma, mb) = (self.mid_lp[0].run(self.mid_hp[0].run(l)), self.mid_lp[1].run(self.mid_hp[1].run(r)));
+            let m = 0.5 * (a + b);
             self.acc += p;
+            self.acc_band += 0.5 * (ma * ma + mb * mb);
+            self.acc_mono += m * m;
             self.acc_n += 1;
             if self.acc_n >= self.hop {
-                let power = self.acc / self.acc_n as f32;
+                let n = self.acc_n as f32;
+                let (power, band, mono) = (self.acc / n, self.acc_band / n, self.acc_mono / n);
                 self.acc = 0.0;
+                self.acc_band = 0.0;
+                self.acc_mono = 0.0;
                 self.acc_n = 0;
-                self.on_hop(power);
+                self.on_hop(power, band, mono);
             }
         }
     }
@@ -463,5 +563,39 @@ mod tests {
         let lo = run(Role::Lows, &bus, Some(&side)).readings().rest.unwrap();
         assert!((hi - (-12.0 - 3.0)).abs() < 0.3, "{hi:.2}");
         assert!((lo - (-6.0 - 3.0)).abs() < 0.3, "{lo:.2}");
+    }
+
+    #[test]
+    fn the_bed_is_averaged_in_the_clap_band_and_the_drums_report_body_and_mono() {
+        let n = ms(9000.0);
+        let side = claps(n, 400.0, 1714.0, 0.8);
+        // a 1 kHz "growl" at -12 dB for the rest of the bar, silent from 60 ms before each clap to 500 ms after
+        let g = tone(n, 1000.0, |t| {
+            let ph = (t - 400.0).rem_euclid(1714.0);
+            if ph < 500.0 || ph > 1714.0 - 60.0 {
+                0.0
+            } else {
+                0.25
+            }
+        });
+        let r = run(Role::Growls, &g, Some(&side)).readings();
+        // a sine of amplitude 0.25 reads -12 - 3 = -15 dB; the first and last hops catch its edges
+        let bed = r.bed_band.unwrap();
+        assert!((bed + 15.0).abs() < 0.6, "bed {bed}");
+        // a 100 Hz tone is outside the band
+        let low = tone(n, 100.0, |_| 0.25);
+        let r = run(Role::Growls, &low, Some(&side)).readings();
+        assert!(r.bed_band.unwrap() < -40.0, "{:?}", r.bed_band);
+        // the drums: left and right the same, so nothing is lost in mono
+        let d = run(Role::Drums, &side, None).readings();
+        assert!(d.body_band.is_some());
+        assert!(d.mono_loss.unwrap().abs() < 0.1, "{:?}", d.mono_loss);
+        // left and right out of phase: everything is lost
+        let mut m = Meter::new(SR, Role::Drums);
+        let inv: Vec<f32> = side.iter().map(|v| -v).collect();
+        for (a, b) in side.chunks(512).zip(inv.chunks(512)) {
+            m.process([a, b], Some([a, a]));
+        }
+        assert!(m.readings().mono_loss.unwrap() < -40.0, "{:?}", m.readings().mono_loss);
     }
 }

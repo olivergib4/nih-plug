@@ -29,6 +29,9 @@ pub const BODY_FROM_MS: f32 = 30.0;
 /// The band the clap body lives in, and where the growls take room from it.
 pub const BAND_LO_HZ: f32 = 400.0;
 pub const BAND_HI_HZ: f32 = 2500.0;
+/// How far under the trigger threshold the level has to fall before the next clap can trigger (12 dB, as in
+/// Clap Space: a decaying tail does not swing that far back up).
+const REARM: f32 = 0.251_188_6;
 const RING: usize = 64;
 const KEEP: usize = 4;
 const FLOOR_DB: f32 = -120.0;
@@ -163,6 +166,11 @@ pub struct Meter {
     /// Samples since the last trigger (saturating); `usize::MAX` = no clap yet.
     since: usize,
     retrig: usize,
+    /// The clap on the sidechain is the raw one and can hold its level for half a second: after a trigger
+    /// the detector waits until the level has fallen well under the trigger threshold before it fires again.
+    armed: bool,
+    /// Level of the hit that triggered last (its first 20 ms).
+    trig_level: f32,
     acc: f32,
     acc_band: f32,
     acc_mono: f32,
@@ -217,6 +225,8 @@ impl Meter {
             peak_decay: (-1.0 / (3.0 * sr)).exp(),
             since: usize::MAX,
             retrig: (0.3 * sr) as usize,
+            armed: true,
+            trig_level: 0.0,
             acc: 0.0,
             acc_band: 0.0,
             acc_mono: 0.0,
@@ -404,7 +414,19 @@ impl Meter {
                 self.since = self.since.saturating_add(1).min(usize::MAX - 1);
             }
             let free = self.since == usize::MAX || self.since >= self.retrig;
-            if free && self.env > 1e-3 && self.env >= before_peak * rel && self.env >= self.peak * rel {
+            if self.env < self.peak * rel * REARM {
+                self.armed = true;
+            }
+            // the level of a hit is the loudest of its first 20 ms
+            if self.since < (0.02 * self.sr) as usize {
+                self.trig_level = self.trig_level.max(self.env);
+            }
+            // something 12 dB louder than the last hit also counts (a steady background that happened to
+            // trigger must not make the detector miss the clap)
+            let louder = self.env >= self.trig_level * 4.0;
+            if (self.armed || louder) && free && self.env > 1e-3 && self.env >= before_peak * rel && self.env >= self.peak * rel {
+                self.armed = false;
+                self.trig_level = self.env;
                 self.on_trigger();
             }
             // the level as it will be after what still follows on this bus
@@ -597,5 +619,26 @@ mod tests {
             m.process([a, b], Some([a, a]));
         }
         assert!(m.readings().mono_loss.unwrap() < -40.0, "{:?}", m.readings().mono_loss);
+    }
+
+    #[test]
+    fn a_clap_that_holds_its_level_for_half_a_second_triggers_once() {
+        let n = ms(9000.0);
+        // the raw clap as the sidechain carries it: full level for 500 ms, every bar
+        let mut seed = 7u32;
+        let mut side = vec![0.0f32; n];
+        let mut at = ms(400.0);
+        let mut hits = 0;
+        while at + ms(600.0) < n {
+            for i in 0..ms(500.0) {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                side[at + i] = 0.8 * ((seed >> 9) as f32 / (1u32 << 22) as f32 - 1.0);
+            }
+            at += ms(1714.0);
+            hits += 1;
+        }
+        let g = tone(n, 1000.0, |_| 0.25);
+        let m = run(Role::Growls, &g, Some(&side));
+        assert_eq!(m.triggers, hits);
     }
 }

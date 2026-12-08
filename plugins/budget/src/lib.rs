@@ -291,7 +291,12 @@ fn rows(p: &BudgetParams) -> Vec<RowView> {
                 names.push(NAMES[i]);
             }
         }
-        names.join(", ")
+        // the headline is one line: more than two names would run off the window
+        if names.len() > 2 {
+            format!("{}, {} and {} more", names[0], names[1], names.len() - 2)
+        } else {
+            names.join(", ")
+        }
     };
     let (over, close) = (list(3), list(2));
     let fine = r[..R_ALL].iter().any(|x| x.state == 1);

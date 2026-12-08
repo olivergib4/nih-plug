@@ -3,7 +3,7 @@
 //! own bus in four windows and reports them in dBFS:
 //!
 //! * `during`: the level from the hit to 95 ms after it (on the drums this is "the clap level"),
-//! * `before`: the last 40 ms before the hit,
+//! * `before`: the last 30 ms before the hit,
 //! * `after`: the loudest 30 ms between 95 and 500 ms after the hit,
 //! * `rest`: the loudest 30 ms from 500 ms after the hit until 60 ms before the next one.
 //!
@@ -309,9 +309,11 @@ impl Meter {
                 self.bed_band.push(to_db(self.bed_acc / self.bed_n as f32));
             }
         }
-        // the last four finished hops: 40 to 50 ms, so a duck that starts 60 ms ahead is fully inside
-        if self.ring_n >= 4 {
-            self.before.push(to_db(self.recent(4)));
+        // the last three finished hops: 30 to 40 ms. A duck that starts 55 ms ahead is then fully inside even
+        // when the duck's own detector fires a few milliseconds later than this one (with four hops the
+        // earliest one could lie before the duck and read as loud growls)
+        if self.ring_n >= 3 {
+            self.before.push(to_db(self.recent(3)));
         }
         self.since = 0;
         self.hops = 0;

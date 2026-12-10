@@ -48,6 +48,7 @@ members = [
   "plugins/clapdsp",
   "plugins/clapspace",
   "plugins/budget",
+  "plugins/levelmatch",
   "plugins/clapshaper",
 ]
 

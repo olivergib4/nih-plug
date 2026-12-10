@@ -16,11 +16,14 @@
 //!
 //! These three are averages over the last four claps, not the loudest value.
 //!
-//! Drums and growls are measured above 150 Hz, the sub over the full band (`Lows`: below 150 Hz, for a
-//! bus that carries growls and sub together). The reported value of each
+//! Drums and growls are measured above 150 Hz, the sub over the full band (`Lows`: below 90 Hz, for a
+//! bus that carries growls and sub together; the growls' own low end between 90 and 150 Hz would
+//! otherwise count as sub and hide a change of the sub). The reported value of each
 //! window is the loudest of the last four claps (the mean for `during`), so one odd bar does not hide.
 
 pub const HOP_MS: f32 = 10.0;
+/// Where a shared growl + sub bus is split for the sub reading.
+pub const LOWS_HZ: f32 = 90.0;
 pub const DURING_MS: f32 = 95.0;
 /// How long the kick is loud: the window the sub has to stay out of.
 pub const KICK_MS: f32 = 125.0;
@@ -43,7 +46,7 @@ pub enum Role {
     Drums,
     Growls,
     Sub,
-    /// The part below 150 Hz of a bus that carries the growls and the sub together.
+    /// The part below 90 Hz (48 dB per octave) of a bus that carries the growls and the sub together.
     Lows,
     /// The sub, with the kick (not the clap) on the sidechain: `during` is the loudest 30 ms of the sub
     /// while the kick sounds (30 to 125 ms after it starts), `rest` the sub's own level later in the bar.
@@ -161,6 +164,8 @@ pub struct Meter {
     /// levels are read as they leave that clip and not as they enter it.
     pub clip_after: bool,
     band: [Hp4; 2],
+    /// `Lows` only: a second low-pass, so the growls' low end stays out of the sub reading.
+    band2: [Hp4; 2],
     mid_hp: [Hp4; 2],
     mid_lp: [Hp4; 2],
     det: Hp4,
@@ -222,7 +227,8 @@ impl Meter {
             thr_db: 12.0,
             gain_after: 1.0,
             clip_after: false,
-            band: if role == Role::Lows { [Hp4::low(sr, 150.0); 2] } else { [Hp4::new(sr, 150.0); 2] },
+            band: if role == Role::Lows { [Hp4::low(sr, LOWS_HZ); 2] } else { [Hp4::new(sr, 150.0); 2] },
+            band2: [Hp4::low(sr, LOWS_HZ); 2],
             mid_hp: [Hp4::new(sr, BAND_LO_HZ); 2],
             mid_lp: [Hp4::low(sr, BAND_HI_HZ); 2],
             det: Hp4::new(sr, 2000.0),
@@ -454,7 +460,11 @@ impl Meter {
                 l = l.clamp(-1.0, 1.0);
                 r = r.clamp(-1.0, 1.0);
             }
-            let (a, b) = (self.band[0].run(l), self.band[1].run(r));
+            let (mut a, mut b) = (self.band[0].run(l), self.band[1].run(r));
+            if self.role == Role::Lows {
+                a = self.band2[0].run(a);
+                b = self.band2[1].run(b);
+            }
             let p = if self.role == Role::Sub || self.role == Role::SubKick { 0.5 * (l * l + r * r) } else { 0.5 * (a * a + b * b) };
             let (ma, mb) = (self.mid_lp[0].run(self.mid_hp[0].run(l)), self.mid_lp[1].run(self.mid_hp[1].run(r)));
             let m = 0.5 * (a + b);
@@ -604,6 +614,17 @@ mod tests {
         let lo = run(Role::Lows, &bus, Some(&side)).readings().rest.unwrap();
         assert!((hi - (-12.0 - 3.0)).abs() < 0.3, "{hi:.2}");
         assert!((lo - (-6.0 - 3.0)).abs() < 0.3, "{lo:.2}");
+    }
+
+    #[test]
+    fn the_low_end_of_the_growls_does_not_count_as_sub() {
+        let n = ms(9000.0);
+        let side = claps(n, 500.0, 1714.0, 0.8);
+        let sub = tone(n, 40.0, |_| 0.25);
+        let g = tone(n, 130.0, |_| 0.5);
+        let bus: Vec<f32> = g.iter().zip(&sub).map(|(a, b)| a + b).collect();
+        let lo = run(Role::Lows, &bus, Some(&side)).readings().rest.unwrap();
+        assert!((lo - (-12.0 - 3.0)).abs() < 0.8, "{lo:.2}");
     }
 
     #[test]

@@ -850,7 +850,7 @@ dependencies = [
 
 [[package]]
 name = "budget"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "nih_plug",
  "nih_plug_vizia",

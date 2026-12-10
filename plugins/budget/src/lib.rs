@@ -89,7 +89,7 @@ pub enum Bus {
     #[name = "Sub"]
     Sub,
     /// A bus that carries the growls and the sub together (after its clip): above 150 Hz counts as the
-    /// growls, below as the sub.
+    /// growls, below 90 Hz as the sub.
     #[name = "Growls + Sub bus"]
     Bed,
     /// An extra copy on the sub track with the kick (not the clap) on its sidechain: reads how far the sub

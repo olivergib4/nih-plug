@@ -850,7 +850,7 @@ dependencies = [
 
 [[package]]
 name = "budget"
-version = "1.2.2"
+version = "1.2.3"
 dependencies = [
  "nih_plug",
  "nih_plug_vizia",
@@ -3189,7 +3189,7 @@ checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
 
 [[package]]
 name = "levelmatch"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "nih_plug",
  "nih_plug_vizia",

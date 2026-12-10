@@ -149,10 +149,10 @@ impl Default for BudgetParams {
             thr: db("Trigger within", 12.0, 3.0, 40.0),
             trim: db("Level change after this", 0.0, -24.0, 24.0),
             clip_after: BoolParam::new("Then clipped", false),
-            // how far under the clap each one has to stay; the defaults are what sounded right in the
+            // how far under the clap each one has to stay (below 0: it may be that far over the clap); the defaults are what sounded right in the
             // tough session (growls) and what the reference does (sub)
-            g_after: db("Budget: growls right after the clap", 8.0, 0.0, 30.0),
-            g_rest: db("Budget: growls rest of the bar", 3.0, 0.0, 30.0),
+            g_after: db("Budget: growls right after the clap", 8.0, -6.0, 30.0),
+            g_rest: db("Budget: growls rest of the bar", 3.0, -6.0, 30.0),
             g_before: db("Budget: growls just before the clap", 20.0, 0.0, 60.0),
             s_under: db("Budget: sub under the clap", 12.0, 0.0, 60.0),
             s_rest: db("Budget: sub rest of the bar", 0.0, -6.0, 30.0),

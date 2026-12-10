@@ -107,7 +107,7 @@ fn lines(p: &LevelMatchParams, s: &Status) -> (String, String) {
         String::from("play the drop for a few seconds")
     } else {
         let off = lv as f32 / 10.0 + trim - p.target.value();
-        if off.abs() < 0.25 {
+        if off.abs() < 0.5 {
             String::from("on target")
         } else if off > 0.0 {
             format!("{off:.1} dB over target")

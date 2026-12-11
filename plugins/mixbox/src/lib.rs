@@ -894,19 +894,22 @@ impl Plugin for MixBox {
             _ => None,
         };
         if let Ok(mut cuts) = self.params.cuts.write() {
-            if cuts.len() == CELLS + 1 {
-                if let Some(k) = owner {
-                    if cuts[..CELLS].iter().any(|c| *c < 0.0) {
-                        for i in 0..CELLS {
-                            CUT[k][i].store(cuts[i].to_bits(), Ordering::Relaxed);
-                        }
-                        CUT_SHIFT[k].store(cuts[CELLS] as i32, Ordering::Relaxed);
-                        SHIFT_SET[k].store(true, Ordering::Relaxed);
-                    }
-                }
-            } else {
+            if cuts.len() != CELLS + 1 {
                 cuts.clear();
                 cuts.resize(CELLS + 1, 0.0);
+            }
+            // the copy on a carved bus is the keeper of that bus's cuts: what it has saved (nothing, for a
+            // new copy or an older project) replaces whatever another project left behind in this session
+            if let Some(k) = owner {
+                for i in 0..CELLS {
+                    CUT[k][i].store(cuts[i].min(0.0).to_bits(), Ordering::Relaxed);
+                }
+                if cuts[..CELLS].iter().any(|c| *c < 0.0) {
+                    CUT_SHIFT[k].store(cuts[CELLS] as i32, Ordering::Relaxed);
+                    SHIFT_SET[k].store(true, Ordering::Relaxed);
+                }
+                LAST_PAINT.store(u32::MAX, Ordering::Relaxed);
+                CUT_REV.fetch_add(1, Ordering::Relaxed);
             }
         }
         // a held reference comes back with the project

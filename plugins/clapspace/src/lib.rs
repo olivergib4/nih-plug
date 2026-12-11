@@ -63,6 +63,8 @@ pub struct ClapSpaceParams {
     pub pre_margin: FloatParam,
     #[id = "pre_cap"]
     pub pre_cap: FloatParam,
+    #[id = "pre_click"]
+    pub pre_click: FloatParam,
 }
 
 fn db(name: &str, default: f32, min: f32, max: f32) -> FloatParam {
@@ -111,6 +113,7 @@ impl Default for ClapSpaceParams {
             pre: BoolParam::new("Dip before the hit", false),
             pre_margin: db("Stay under the hit by", 8.0, 0.0, 20.0),
             pre_cap: db("Dip at most", 18.0, 0.0, 30.0),
+            pre_click: db("Stay under the click by", 14.0, 0.0, 30.0),
         }
     }
 }
@@ -159,6 +162,7 @@ impl ClapSpaceParams {
             pre_on: self.pre.value(),
             pre_margin_db: self.pre_margin.value(),
             pre_cap_db: self.pre_cap.value(),
+            pre_click_db: self.pre_click.value(),
             ..SpaceSettings::default()
         }
     }
@@ -272,6 +276,7 @@ impl Plugin for ClapSpace {
                 Label::new(cx, "DIP BEFORE THE HIT (growls; key = drums bus)").height(Pixels(26.0)).top(Pixels(8.0));
                 row(cx, "Dip before the hit", |p| &p.pre);
                 row(cx, "Under the hit by", |p| &p.pre_margin);
+                row(cx, "Under the click by", |p| &p.pre_click);
                 row(cx, "Dip at most", |p| &p.pre_cap);
                 Label::new(
                     cx,

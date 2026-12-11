@@ -100,6 +100,9 @@ pub struct SpaceSettings {
     pub pre_on: bool,
     pub pre_margin_db: f32,
     pub pre_cap_db: f32,
+    /// The same margin for the click range (`PRE_CLICK_FROM_BAND` up, about 2.4 kHz and above), where the
+    /// hit is judged by its first `PRE_CLICK_MS`: how far under the click of a kick or clap the signal sits.
+    pub pre_click_db: f32,
 }
 
 impl Default for SpaceSettings {
@@ -134,6 +137,7 @@ impl Default for SpaceSettings {
             pre_on: false,
             pre_margin_db: 8.0,
             pre_cap_db: 18.0,
+            pre_click_db: 14.0,
         }
     }
 }
@@ -141,14 +145,20 @@ impl Default for SpaceSettings {
 /// Lookahead of the `Growls` and `Sub` roles: fixed, so the latency does not move with the "before" time.
 pub const LOOK_MS: f32 = 64.0;
 /// Lookahead of the `Growls` role while the spectral dip before the hit is on.
-pub const PRE_LOOK_MS: f32 = 170.0;
+pub const PRE_LOOK_MS: f32 = 250.0;
 /// The dip starts this long before the hit, is fully in by `PRE_FULL_MS` before it (the timing measured
 /// in SYFM drop 1) and is gone `PRE_RELEASE_MS` after it, where the duck has taken over.
 pub const PRE_START_MS: f32 = 160.0;
 pub const PRE_FULL_MS: f32 = 75.0;
 pub const PRE_RELEASE_MS: f32 = 30.0;
-/// The hit is read over its first this many ms, as it will be after a ceiling at full scale.
+/// The hit is read over its first this many ms, as it will be after a ceiling at full scale, and its
+/// click over the first `PRE_CLICK_MS`: a band counts at whichever is louder, so the short click of a
+/// kick is not averaged away. The lookahead is long enough that the hit being made room for is the one
+/// that was read (kick and clap each get their own dip).
 pub const PRE_HIT_MS: f32 = 80.0;
+pub const PRE_CLICK_MS: f32 = 15.0;
+/// The first band of the click range (2.4 kHz).
+pub const PRE_CLICK_FROM_BAND: usize = 6;
 /// The bands of the dip: bells half an octave apart from 300 Hz to 9.6 kHz.
 pub const PRE_BANDS: usize = 11;
 pub const PRE_F0_HZ: f32 = 300.0;
@@ -415,6 +425,12 @@ pub struct Space {
     pre_sc: [Bq; PRE_BANDS],
     pre_in: [Bq; PRE_BANDS],
     pre_acc: [f64; PRE_BANDS],
+    pre_click: [f64; PRE_BANDS],
+    /// The hit below the bands (around 120 Hz): where a kick has its weight. Only used to tell which
+    /// bands the hit really lives in, so a kick does not earn room in mids it barely touches.
+    pre_low: Bq,
+    pre_low_acc: f64,
+    pre_low_hit: f64,
     pre_hit: [f64; PRE_BANDS],
     pre_have: bool,
     pre_run: [f64; PRE_BANDS],
@@ -478,6 +494,10 @@ impl Space {
             pre_sc: [Bq::default(); PRE_BANDS],
             pre_in: [Bq::default(); PRE_BANDS],
             pre_acc: [0.0; PRE_BANDS],
+            pre_click: [0.0; PRE_BANDS],
+            pre_low: Bq::default(),
+            pre_low_acc: 0.0,
+            pre_low_hit: 0.0,
             pre_hit: [0.0; PRE_BANDS],
             pre_have: false,
             pre_run: [0.0; PRE_BANDS],
@@ -517,6 +537,7 @@ impl Space {
     /// The band-passes, flat bells, and the matrix that undoes the overlap of the bells.
     fn pre_setup(&mut self) {
         let sr = self.sr as f64;
+        self.pre_low.bandpass(sr, 120.0, 0.7);
         let mut a = [[0.0f64; PRE_BANDS]; PRE_BANDS];
         for j in 0..PRE_BANDS {
             let f = self.pre_centre(j);
@@ -564,9 +585,10 @@ impl Space {
             return;
         }
         let db = |p: f64| 10.0 * (p + 1e-20).log10();
-        let top = self.pre_hit.iter().cloned().fold(f64::MIN, f64::max);
-        let (margin, cap) = (self.cur.pre_margin_db as f64, self.cur.pre_cap_db.max(0.0) as f64);
+        let top = self.pre_hit.iter().cloned().fold(self.pre_low_hit, f64::max);
+        let cap = self.cur.pre_cap_db.max(0.0) as f64;
         for b in 0..PRE_BANDS {
+            let margin = if b >= PRE_CLICK_FROM_BAND { self.cur.pre_click_db } else { self.cur.pre_margin_db } as f64;
             let (h, r) = (db(self.pre_hit[b]), db(self.pre_run[b]));
             let w = ((h - (db(top) - PRE_SPAN_DB as f64)) / PRE_FULL_DB as f64).clamp(0.0, 1.0);
             self.pre_want[b] = w * ((h - margin) - r).clamp(-cap, 0.0);
@@ -637,6 +659,7 @@ impl Space {
         for b in self.pre_sc.iter_mut().chain(self.pre_in.iter_mut()) {
             b.clear();
         }
+        self.pre_low.clear();
         for ch in self.pre_bell.iter_mut() {
             for b in ch.iter_mut() {
                 b.clear();
@@ -830,7 +853,7 @@ impl Space {
         let mut min_gain = 1.0f32;
         let pre = role == SpaceRole::Growls && self.cur.pre_on;
         let pre_hit_len = (PRE_HIT_MS * self.sr / 1000.0) as usize;
-        let pre_start = look.saturating_sub((PRE_START_MS * self.sr / 1000.0) as usize);
+        let pre_click_len = (PRE_CLICK_MS * self.sr / 1000.0) as usize;
         let mut pre_deep = 0.0f64;
         for i in 0..len {
             // trigger
@@ -844,7 +867,10 @@ impl Space {
             } else {
                 channels[0][i]
             };
-            let d = (self.det.run(trig as f64) as f32).abs();
+            // with the dip on, hits are found on the signal as it is after a ceiling at full scale, so a
+            // kick is not hidden behind a clap that leaves its bus 20 dB hotter
+            let seen = if pre { trig.clamp(-1.0, 1.0) } else { trig };
+            let d = (self.det.run(seen as f64) as f32).abs();
             self.env = if d > self.env { d } else { self.env * self.env_rel };
             self.peak = (self.peak * self.peak_rel).max(self.env);
             if self.env < self.peak * rearm {
@@ -862,24 +888,33 @@ impl Space {
                 self.trig_level = self.env;
                 self.triggers = self.triggers.wrapping_add(1);
                 self.pre_acc = [0.0; PRE_BANDS];
+                self.pre_click = [0.0; PRE_BANDS];
+                self.pre_low_acc = 0.0;
             }
             if pre {
                 // the hit as it will be after a ceiling at full scale, band by band, over its first 80 ms
                 let sc = (trig as f64).clamp(-1.0, 1.0);
+                let yl = self.pre_low.run(sc);
+                if self.since < pre_hit_len {
+                    self.pre_low_acc += yl * yl;
+                }
                 for b in 0..PRE_BANDS {
                     let y = self.pre_sc[b].run(sc);
                     if self.since < pre_hit_len {
                         self.pre_acc[b] += y * y;
                     }
+                    if self.since < pre_click_len {
+                        self.pre_click[b] += y * y;
+                    }
                 }
                 if self.since + 1 == pre_hit_len {
                     for b in 0..PRE_BANDS {
-                        let new = self.pre_acc[b] / pre_hit_len as f64;
-                        self.pre_hit[b] = if self.pre_have { 0.5 * self.pre_hit[b] + 0.5 * new } else { new };
+                        let body = self.pre_acc[b] / pre_hit_len as f64;
+                        // the click range counts at the click's own level, the body range over the whole hit
+                        self.pre_hit[b] = if b >= PRE_CLICK_FROM_BAND { body.max(self.pre_click[b] / pre_click_len.max(1) as f64) } else { body };
                     }
+                    self.pre_low_hit = self.pre_low_acc / pre_hit_len as f64;
                     self.pre_have = true;
-                    self.pre_plan();
-                } else if self.since == pre_start {
                     self.pre_plan();
                 }
             }
@@ -1676,12 +1711,46 @@ mod tests {
         let down = tone_db(far, 600.0) - tone_db(w, 600.0);
         assert!(down > 5.0 && down < 9.5, "600 Hz came down {down:.1} dB");
         let high = tone_db(far, 4800.0) - tone_db(w, 4800.0);
-        assert!(high.abs() < 0.7, "4.8 kHz moved {high:.2} dB");
+        // (the hit's own 6 kHz click earns a little room near it, no more)
+        assert!(high.abs() < 1.5, "4.8 kHz moved {high:.2} dB");
         // well away from the hits nothing is touched
         assert!(tone_db(far, 600.0).abs() < 0.3, "{:.2}", tone_db(far, 600.0));
         // and it is back 60 ms after the hit
         let after = &y[hit + ms(60.0)..hit + ms(200.0)];
         assert!(tone_db(after, 600.0).abs() < 0.5, "{:.2}", tone_db(after, 600.0));
+    }
+
+    #[test]
+    fn a_kick_gets_room_for_its_click_and_a_clap_for_its_body_each_from_its_own_hit() {
+        let n = ms(5000.0);
+        // growl: loud at 600 Hz (the clap's body) and at 3.4 kHz (the kick's click)
+        let main: Vec<f32> = tone(n, 600.0, 1.0).iter().zip(tone(n, 3400.0, 0.5)).map(|(a, b)| a + b).collect();
+        let kicks = [ms(800.0), ms(1657.0), ms(2514.0), ms(3371.0)];
+        let claps = [ms(1228.5), ms(2085.5), ms(2942.5), ms(3799.5)];
+        let mut side = vec![0.0f32; n];
+        for &a in &kicks {
+            for i in 0..ms(120.0) {
+                let t = i as f32 / SR;
+                let click = if i < ms(12.0) { 0.9 * (2.0 * std::f32::consts::PI * 3400.0 * t).sin() } else { 0.0 };
+                side[a + i] += 1.5 * (-t / 0.06).exp() * (2.0 * std::f32::consts::PI * 60.0 * t).sin() + click;
+            }
+        }
+        for (x, y) in side.iter_mut().zip(hit_at(n, &claps, 600.0)) {
+            *x += 6.0 * y;
+        }
+        let s = SpaceSettings { role: SpaceRole::Growls, depth_db: 0.0, pre_on: true, ..Default::default() };
+        let (y, sp) = run_with(s, &main, &side);
+        assert_eq!(sp.triggers, 8, "kicks and claps both trigger, although the clap is far hotter");
+        let look = ms(PRE_LOOK_MS);
+        let before = |hit: usize, hz: f32| {
+            let h = hit + look + ms(HIT_AFTER_TRIGGER_MS);
+            tone_db(&y[h - ms(300.0)..h - ms(200.0)], hz) - tone_db(&y[h - ms(60.0)..h - ms(10.0)], hz)
+        };
+        // before the kick: the click's range comes down, the clap's body range does not
+        assert!(before(kicks[3], 3400.0) > 4.0, "3.4 kHz before the kick: {:.1}", before(kicks[3], 3400.0));
+        assert!(before(kicks[3], 600.0).abs() < 1.5, "600 Hz before the kick: {:.1}", before(kicks[3], 600.0));
+        // before the clap: the body range comes down
+        assert!(before(claps[3], 600.0) > 4.0, "600 Hz before the clap: {:.1}", before(claps[3], 600.0));
     }
 
     #[test]

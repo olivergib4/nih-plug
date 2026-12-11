@@ -1,9 +1,10 @@
 //! The carving side of Mix Box: turns "this much less in this row, at this point of the bar" into sound.
 //!
-//! One bell per row of the box, minimum phase (no pre-ringing, no latency), gains moved smoothly so a
-//! cut that starts or ends in the middle of a note does not click. The bells of neighbouring rows
-//! overlap, so the gains are trimmed a few times round until every row sits at its wanted cut; the bells
-//! only ever cut, so a row next to a cut one gives up a little (under a dB for a 9 dB cut).
+//! Every row has a gain; a shelf on each edge between two rows steps from one row's gain to the next,
+//! minimum phase (no pre-ringing, no latency). Rows cut by the same amount next to each other come out
+//! flat across all of them. The gains are moved smoothly, so a cut that starts or ends in the middle of
+//! a note does not click, and trimmed a few times round until the average of every row sits at its
+//! wanted cut (a row next to a cut one still gives up a little at their shared edge).
 //!
 //! No plugin types in here, so it can be tested on its own.
 
@@ -13,11 +14,11 @@ use crate::grid::{BANDS, EDGES};
 pub const MAX_CUT_DB: f32 = 24.0;
 /// How fast a cut comes in and goes out (time constant, ms).
 const SMOOTH_MS: f64 = 6.0;
-/// The bells are retuned every this many samples while a gain is moving.
-const EVERY: u32 = 16;
+/// The filters are retuned every this many samples while a gain is moving (every sample: coarser steps were audible as a jump on a deep cut).
+const EVERY: u32 = 1;
 
 #[derive(Clone, Copy, Default)]
-struct Bell {
+struct Shelf {
     b0: f64,
     b1: f64,
     b2: f64,
@@ -27,18 +28,20 @@ struct Bell {
     s2: f64,
 }
 
-impl Bell {
-    fn set(&mut self, sr: f64, f0: f64, q: f64, gain_db: f64) {
+impl Shelf {
+    /// A high shelf: `gain_db` above `f0`, nothing below.
+    fn set(&mut self, sr: f64, f0: f64, gain_db: f64) {
         let a = 10f64.powf(gain_db / 40.0);
         let w = 2.0 * std::f64::consts::PI * f0 / sr;
         let (c, s) = (w.cos(), w.sin());
-        let al = s / (2.0 * q);
-        let a0 = 1.0 + al / a;
-        self.b0 = (1.0 + al * a) / a0;
-        self.b1 = -2.0 * c / a0;
-        self.b2 = (1.0 - al * a) / a0;
-        self.a1 = -2.0 * c / a0;
-        self.a2 = (1.0 - al / a) / a0;
+        let al = s / (2.0 * SHELF_Q);
+        let sq = 2.0 * a.sqrt() * al;
+        let a0 = (a + 1.0) - (a - 1.0) * c + sq;
+        self.b0 = a * ((a + 1.0) + (a - 1.0) * c + sq) / a0;
+        self.b1 = -2.0 * a * ((a - 1.0) + (a + 1.0) * c) / a0;
+        self.b2 = a * ((a + 1.0) + (a - 1.0) * c - sq) / a0;
+        self.a1 = 2.0 * ((a - 1.0) - (a + 1.0) * c) / a0;
+        self.a2 = ((a + 1.0) - (a - 1.0) * c - sq) / a0;
     }
     fn db_at(&self, sr: f64, f: f64) -> f64 {
         let w = 2.0 * std::f64::consts::PI * f / sr;
@@ -56,20 +59,46 @@ impl Bell {
     }
 }
 
+/// The shelves are a little sharper than a plain one, so a single row keeps most of its cut to itself.
+const SHELF_Q: f64 = 1.0;
+/// The edges between the rows: one shelf sits on each.
+const SPLITS: usize = BANDS - 1;
+
+/// What row gains (dB) do on average inside `row`: the lowest row sets the level of everything, and a
+/// shelf on every edge between two rows steps to the next row's gain.
+fn row_average(sr: f64, gains: &[f64; BANDS], row: usize) -> f64 {
+    let (lo, hi) = (EDGES[row] as f64, (EDGES[row + 1] as f64).min(0.45 * sr));
+    let mut pow = 0.0;
+    const N: usize = 12;
+    for n in 0..N {
+        let f = lo * (hi / lo).powf((n as f64 + 0.5) / N as f64);
+        let mut db = gains[0];
+        for j in 0..SPLITS {
+            let step = gains[j + 1] - gains[j];
+            if step != 0.0 {
+                let mut sh = Shelf::default();
+                sh.set(sr, EDGES[j + 1] as f64, step);
+                db += sh.db_at(sr, f);
+            }
+        }
+        pow += 10f64.powf(db / 10.0);
+    }
+    10.0 * (pow / N as f64).log10()
+}
+
 pub struct Carver {
     sr: f64,
-    bell: [[Bell; BANDS]; 2],
-    f0: [f64; BANDS],
-    q: [f64; BANDS],
-    /// What a cut of 1 dB in row j does at the centre of row i.
+    shelf: [[Shelf; SPLITS]; 2],
+    /// What a cut of 1 dB in row j does to the average of row i.
     over: [[f64; BANDS]; BANDS],
-    /// Wanted cut per row (dB, 0 or negative), smoothed, and what the bells are set to.
+    /// Wanted cut per row (dB, 0 or negative), smoothed, and the row gains the filters are set to.
     want: [f64; BANDS],
     now: [f64; BANDS],
     set: [f64; BANDS],
+    flat: f64,
     k: f64,
     count: u32,
-    /// True while any bell is away from 0 dB (the sound is being changed).
+    /// True while the sound is being changed.
     pub active: bool,
 }
 
@@ -78,34 +107,28 @@ impl Carver {
         let sr = sample_rate as f64;
         let mut c = Carver {
             sr,
-            bell: [[Bell::default(); BANDS]; 2],
-            f0: [0.0; BANDS],
-            q: [1.0; BANDS],
+            shelf: [[Shelf::default(); SPLITS]; 2],
             over: [[0.0; BANDS]; BANDS],
             want: [0.0; BANDS],
             now: [0.0; BANDS],
             set: [0.0; BANDS],
+            flat: 1.0,
             k: 1.0 - (-1.0 / (SMOOTH_MS / 1000.0 * sr)).exp(),
             count: 0,
             active: false,
         };
-        let mut a = [[0.0f64; BANDS]; BANDS];
-        for j in 0..BANDS {
-            let (lo, hi) = (EDGES[j] as f64, (EDGES[j + 1] as f64).min(0.45 * sr));
-            c.f0[j] = (lo * hi).sqrt();
-            // a little narrower than the row, so less of it spills into the rows next to it
-            c.q[j] = 1.5 * c.f0[j] / (hi - lo);
-            let mut b = Bell::default();
-            b.set(sr, c.f0[j], c.q[j], -6.0);
-            for i in 0..BANDS {
-                let (l2, h2) = (EDGES[i] as f64, (EDGES[i + 1] as f64).min(0.45 * sr));
-                a[i][j] = b.db_at(sr, (l2 * h2).sqrt()) / -6.0;
-            }
-            for ch in 0..2 {
-                c.bell[ch][j].set(sr, c.f0[j], c.q[j], 0.0);
+        for ch in 0..2 {
+            for j in 0..SPLITS {
+                c.shelf[ch][j].set(sr, EDGES[j + 1] as f64, 0.0);
             }
         }
-        c.over = a;
+        for j in 0..BANDS {
+            let mut probe = [0.0f64; BANDS];
+            probe[j] = -6.0;
+            for i in 0..BANDS {
+                c.over[i][j] = row_average(sr, &probe, i) / -6.0;
+            }
+        }
         c
     }
 
@@ -134,8 +157,7 @@ impl Carver {
             self.count += 1;
             if self.count >= EVERY || !moving {
                 self.count = 0;
-                let mut any = false;
-                // trim the gains until every row's centre sits at its wanted cut; cuts only
+                // trim the row gains until every row's average sits at its wanted cut; cuts only
                 let mut gains = self.now;
                 for _ in 0..4 {
                     for i in 0..BANDS {
@@ -143,18 +165,22 @@ impl Carver {
                         for j in 0..BANDS {
                             got += self.over[i][j] * gains[j];
                         }
-                        gains[i] = (gains[i] + (self.now[i] - got)).clamp(-(MAX_CUT_DB as f64) * 1.25, 0.0);
+                        gains[i] = (gains[i] + (self.now[i] - got)).clamp(-(MAX_CUT_DB as f64) * 1.5, 0.0);
                     }
                 }
+                let mut any = false;
                 for i in 0..BANDS {
-                    let g = gains[i];
-                    if (g - self.set[i]).abs() > 0.02 || (g == 0.0 && self.set[i] != 0.0) {
-                        self.set[i] = g;
-                        for ch in 0..2 {
-                            self.bell[ch][i].set(self.sr, self.f0[i], self.q[i], g);
-                        }
+                    if (gains[i] - self.set[i]).abs() > 0.02 || (gains[i] == 0.0 && self.set[i] != 0.0) {
+                        self.set[i] = gains[i];
                     }
                     any |= self.set[i] != 0.0;
+                }
+                self.flat = 10f64.powf(self.set[0] / 20.0);
+                for j in 0..SPLITS {
+                    let step = self.set[j + 1] - self.set[j];
+                    for ch in 0..2 {
+                        self.shelf[ch][j].set(self.sr, EDGES[j + 1] as f64, step);
+                    }
                 }
                 self.active = any;
             }
@@ -162,10 +188,10 @@ impl Carver {
         if !self.active && !moving {
             return (l, r);
         }
-        let (mut yl, mut yr) = (l as f64, r as f64);
-        for b in 0..BANDS {
-            yl = self.bell[0][b].run(yl);
-            yr = self.bell[1][b].run(yr);
+        let (mut yl, mut yr) = (l as f64 * self.flat, r as f64 * self.flat);
+        for j in 0..SPLITS {
+            yl = self.shelf[0][j].run(yl);
+            yr = self.shelf[1][j].run(yr);
         }
         (yl as f32, yr as f32)
     }
@@ -175,6 +201,7 @@ impl Carver {
 mod tests {
     use super::*;
 
+    /// How far a tone at `hz` comes down with these cuts set, in dB.
     fn level(hz: f32, cut: [f32; BANDS]) -> f32 {
         let mut c = Carver::new(44100.0);
         c.want(&cut);
@@ -191,6 +218,17 @@ mod tests {
         (20.0 * ((4.0 / n as f64) * (a * a + b * b).sqrt()).log10()) as f32
     }
 
+    /// The average over a row (in power), from tones spread across it.
+    fn row_level(row: usize, cut: [f32; BANDS]) -> f32 {
+        let (lo, hi) = (EDGES[row], EDGES[row + 1]);
+        let mut p = 0.0f32;
+        for n in 0..6 {
+            let f = lo * (hi / lo).powf((n as f32 + 0.5) / 6.0);
+            p += 10f32.powf(level(f, cut) / 10.0);
+        }
+        10.0 * (p / 6.0).log10()
+    }
+
     #[test]
     fn nothing_painted_changes_nothing() {
         let mut c = Carver::new(44100.0);
@@ -201,25 +239,26 @@ mod tests {
     }
 
     #[test]
-    fn a_cut_lands_in_its_own_row_at_its_own_depth() {
-        // row 4 is 600 Hz to 1.2 kHz, centre 849 Hz
+    fn a_cut_takes_its_own_row_down_by_what_was_painted() {
+        // row 4 is 600 Hz to 1.2 kHz
         let mut cut = [0.0; BANDS];
         cut[4] = -9.0;
-        assert!((level(849.0, cut) - (-9.0)).abs() < 0.6, "{:.2}", level(849.0, cut));
-        // the centres of the rows next to it stay within a dB, two rows away within half a dB
-        assert!(level(387.0, cut).abs() < 1.0, "{:.2}", level(387.0, cut));
-        assert!(level(1732.0, cut).abs() < 1.0, "{:.2}", level(1732.0, cut));
-        assert!(level(173.0, cut).abs() < 0.5 && level(3536.0, cut).abs() < 0.5);
+        assert!((row_level(4, cut) - (-9.0)).abs() < 0.7, "{:.2}", row_level(4, cut));
+        // the rows next to it give up a little at the shared edge, the ones beyond next to nothing
+        assert!(row_level(3, cut) > -2.2 && row_level(5, cut) > -2.2, "{:.2} {:.2}", row_level(3, cut), row_level(5, cut));
+        assert!(row_level(2, cut).abs() < 0.4 && row_level(6, cut).abs() < 0.4, "{:.2} {:.2}", row_level(2, cut), row_level(6, cut));
     }
 
     #[test]
-    fn two_rows_cut_together_each_reach_their_depth() {
+    fn rows_cut_together_come_out_flat_across_all_of_them() {
         let mut cut = [0.0; BANDS];
         cut[3] = -6.0;
-        cut[4] = -12.0;
-        assert!((level(387.0, cut) - (-6.0)).abs() < 1.0, "{:.2}", level(387.0, cut));
-        assert!((level(849.0, cut) - (-12.0)).abs() < 1.0, "{:.2}", level(849.0, cut));
-        assert!(level(3536.0, cut).abs() < 0.8, "{:.2}", level(3536.0, cut));
+        cut[4] = -6.0;
+        cut[5] = -6.0;
+        for hz in [300.0, 600.0, 849.0, 1200.0, 2000.0] {
+            assert!((level(hz, cut) - level(849.0, cut)).abs() < 1.2, "{hz}: {:.2} vs {:.2}", level(hz, cut), level(849.0, cut));
+        }
+        assert!((row_level(4, cut) - (-6.0)).abs() < 0.7, "{:.2}", row_level(4, cut));
     }
 
     #[test]

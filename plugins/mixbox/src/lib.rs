@@ -103,8 +103,13 @@ static CUT_REV: AtomicU32 = AtomicU32::new(0);
 /// How far the picture is from each carving copy's own clock, in fine steps (its delay against the master
 /// minus the move onto the beat). Kept with the cuts, so they land right before any window has been opened.
 static CUT_SHIFT: [AtomicI32; 2] = [AtomicI32::new(0), AtomicI32::new(0)];
-/// True once the window has lined the buses up from a Master copy in this session.
-static LINED: AtomicBool = AtomicBool::new(false);
+/// The shift the window last worked out for each carved bus, and for how many rounds it has stayed the
+/// same. A shift is only taken over once it has held still for a few seconds, and then only if it is
+/// new or clearly different: while a song starts or a bounce runs the estimate wobbles, and a cut must
+/// not wander with it.
+static SHIFT_CAND: [AtomicI32; 2] = [AtomicI32::new(0), AtomicI32::new(0)];
+static SHIFT_HELD: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+static SHIFT_SET: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
 /// The growl + sub bus after its own devices: only used to say where level is lost.
 static BUS: Slot = Slot::new();
 /// How many fine steps later each bus shows up in the master than in its own copy: drums, growls, sub,
@@ -322,7 +327,19 @@ fn line_up(snap: bool, nudge: i32) {
     }
     let kick = if snap && DRUMS.seen() { beat_offset(&moved) } else { 0 };
     SNAP.store(kick - nudge * (FINE / 8) as i32, Ordering::Relaxed);
-    LINED.store(MASTER.seen(), Ordering::Relaxed);
+    if MASTER.seen() {
+        for (k, lag_of) in [(0usize, 1usize), (1usize, 2usize)] {
+            let cand = lag[lag_of] as i32 - SNAP.load(Ordering::Relaxed);
+            let held = if cand == SHIFT_CAND[k].load(Ordering::Relaxed) { SHIFT_HELD[k].load(Ordering::Relaxed) + 1 } else { 0 };
+            SHIFT_CAND[k].store(cand, Ordering::Relaxed);
+            SHIFT_HELD[k].store(held, Ordering::Relaxed);
+            let current = CUT_SHIFT[k].load(Ordering::Relaxed);
+            if held >= 6 && (!SHIFT_SET[k].load(Ordering::Relaxed) || (cand - current).abs() > 2) {
+                CUT_SHIFT[k].store(cand, Ordering::Relaxed);
+                SHIFT_SET[k].store(true, Ordering::Relaxed);
+            }
+        }
+    }
 }
 
 /// How much quieter each cell leaves the master than the copies on the buses sent it in, in dB.
@@ -587,7 +604,10 @@ impl View for BoxView {
             return;
         }
         event.map(|window_event, meta| match window_event {
-            WindowEvent::MouseDown(MouseButton::Left) => {
+            // quick clicks on one cell arrive as double and triple clicks: each is one more cut
+            WindowEvent::MouseDown(MouseButton::Left)
+            | WindowEvent::MouseDoubleClick(MouseButton::Left)
+            | WindowEvent::MouseTripleClick(MouseButton::Left) => {
                 self.drag = true;
                 self.last = None;
                 cx.capture();
@@ -870,6 +890,7 @@ impl Plugin for MixBox {
                             CUT[k][i].store(cuts[i].to_bits(), Ordering::Relaxed);
                         }
                         CUT_SHIFT[k].store(cuts[CELLS] as i32, Ordering::Relaxed);
+                        SHIFT_SET[k].store(true, Ordering::Relaxed);
                     }
                 }
             } else {
@@ -958,10 +979,7 @@ impl Plugin for MixBox {
             _ => None,
         };
         let mut shift = 0i32;
-        if let Some((k, lag)) = owner {
-            if LINED.load(Ordering::Relaxed) {
-                CUT_SHIFT[k].store(LAG[lag].load(Ordering::Relaxed) - SNAP.load(Ordering::Relaxed), Ordering::Relaxed);
-            }
+        if let Some((k, _)) = owner {
             shift = CUT_SHIFT[k].load(Ordering::Relaxed);
             let rev = CUT_REV.load(Ordering::Relaxed);
             if rev != self.cut_rev_seen || shift != self.saved_shift {

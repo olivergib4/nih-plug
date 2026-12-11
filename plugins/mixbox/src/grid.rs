@@ -226,25 +226,36 @@ pub fn beat_offset(drums: &[f32]) -> i32 {
     if all <= 1e-9 {
         return 0;
     }
-    let rows = if low > 0.02 * all { 0..2 } else { 0..BANDS };
     let mut env = [0.0f32; FINE];
-    for row in rows {
+    let mut lows = [0.0f32; FINE];
+    for row in 0..BANDS {
         for t in 0..FINE {
             env[t] += drums[row * FINE + t];
+            if row < 2 {
+                lows[t] += drums[row * FINE + t];
+            }
         }
     }
-    // the steepest rise of the bar, then back to where that hit first leaves the floor
-    let mut best = (0.0f32, 0usize);
-    for t in 0..FINE {
-        let rise = env[t].sqrt() - env[(t + FINE - 1) % FINE].sqrt();
-        if rise > best.0 {
-            best = (rise, t);
+    let steepest = |e: &[f32; FINE], from: usize, n: usize| {
+        let mut best = (0.0f32, from % FINE);
+        for k in 0..n {
+            let t = (from + k) % FINE;
+            let rise = e[t].sqrt() - e[(t + FINE - 1) % FINE].sqrt();
+            if rise > best.0 {
+                best = (rise, t);
+            }
         }
-    }
-    let mut t = best.1;
+        best.1
+    };
+    // which hit is the kick is read from the lows; where it starts from the whole hit, because the low
+    // end of a kick (and the filter that isolates it) takes tens of ms to build
+    let near = if low > 0.02 * all { steepest(&lows, 0, FINE) } else { steepest(&env, 0, FINE) };
+    let span = FINE / 12;
+    let peak = steepest(&env, (near + FINE - span) % FINE, span + 2);
+    let mut t = peak;
     for _ in 0..6 {
         let prev = (t + FINE - 1) % FINE;
-        if env[prev] > 0.05 * env[best.1] && env[prev] < env[t] {
+        if env[prev] > 0.05 * env[peak] && env[prev] < env[t] {
             t = prev;
         } else {
             break;
@@ -488,5 +499,50 @@ mod tests {
             early[(FINE - 6 + t) % FINE] = (-(t as f32) / 8.0).exp();
         }
         assert_eq!(beat_offset(&early), -6);
+    }
+
+    fn flat(v: f32) -> [f32; CELLS] {
+        [v; CELLS]
+    }
+
+    #[test]
+    fn a_growl_that_never_moves_collides_at_the_hit_and_before_it() {
+        let mut d = flat(SILENT);
+        for c in 24..27 {
+            d[5 * COLS + c] = -6.0;
+        }
+        let g = flat(-10.0);
+        let m = marks(&d, &g, &flat(SILENT), 10.0, 8.0);
+        assert_eq!(m.drum_cells, 3);
+        assert_eq!(m.hits, 3);
+        assert_eq!(m.runs, RUN_COLS as u32);
+        assert!(m.run[5 * COLS + 23] && m.run[5 * COLS + 20] && !m.run[5 * COLS + 19]);
+        assert!((m.closest_hit.unwrap() - 4.0).abs() < 1e-3 && (m.closest_run.unwrap() - 4.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_growl_that_gets_out_of_the_way_is_clean() {
+        let mut d = flat(SILENT);
+        for c in 24..27 {
+            d[5 * COLS + c] = -6.0;
+        }
+        let mut g = flat(-10.0);
+        for c in 20..27 {
+            g[5 * COLS + c] = -30.0;
+        }
+        let m = marks(&d, &g, &flat(SILENT), 10.0, 8.0);
+        assert_eq!((m.hits, m.runs), (0, 0));
+        assert!((m.closest_hit.unwrap() - 24.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn the_sub_under_the_kick_counts_at_the_hit_but_low_rows_have_no_run_up_rule() {
+        let mut d = flat(SILENT);
+        for c in 0..3 {
+            d[c] = -4.0;
+        }
+        let s = flat(-8.0);
+        let m = marks(&d, &flat(SILENT), &s, 10.0, 8.0);
+        assert_eq!((m.hits, m.runs), (3, 0));
     }
 }

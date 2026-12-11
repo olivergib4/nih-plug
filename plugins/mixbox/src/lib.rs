@@ -99,8 +99,9 @@ static LAG: [AtomicI32; 5] = [AtomicI32::new(0), AtomicI32::new(0), AtomicI32::n
 static SNAP: AtomicI32 = AtomicI32::new(0);
 /// The length of one bar in ms, as `f32` bits, for saying delays in ms.
 static BAR_MS: AtomicU32 = AtomicU32::new(0);
-/// The longest delay looked for, in fine steps (a quarter of a bar: about 430 ms at 140 bpm).
-const MAX_LAG: usize = FINE / 4;
+/// The longest delay looked for, in fine steps (half a bar: about 860 ms at 140 bpm). A quarter of a bar
+/// was too short once the growls carried a 170 ms lookahead on top of the rest of the chain.
+const MAX_LAG: usize = FINE / 2;
 /// The column being played, for the line that runs across the box.
 static PLAYHEAD: AtomicU32 = AtomicU32::new(0);
 static PLAYING_AT: AtomicU64 = AtomicU64::new(0);

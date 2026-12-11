@@ -93,6 +93,13 @@ pub struct SpaceSettings {
     /// bus the first kick after a silence is the loudest recent hit and would be shaped as if it were a
     /// clap; keyed from the clap's own bus only claps trigger. Silent or missing sidechain: no triggers.
     pub tail_keyed: bool,
+    /// Growls: the spectral dip before the hit. From `PRE_START_MS` before every hit (fully in by
+    /// `PRE_FULL_MS` before it) the signal is turned down only in the bands where the coming hit has its
+    /// energy, and only as far as needed to sit `pre_margin_db` under the hit there, `pre_cap_db` at most.
+    /// Needs `PRE_LOOK_MS` of lookahead instead of `LOOK_MS`.
+    pub pre_on: bool,
+    pub pre_margin_db: f32,
+    pub pre_cap_db: f32,
 }
 
 impl Default for SpaceSettings {
@@ -124,12 +131,31 @@ impl Default for SpaceSettings {
             push_from_ms: 23.0,
             push_to_ms: 63.0,
             tail_keyed: false,
+            pre_on: false,
+            pre_margin_db: 8.0,
+            pre_cap_db: 18.0,
         }
     }
 }
 
 /// Lookahead of the `Growls` and `Sub` roles: fixed, so the latency does not move with the "before" time.
 pub const LOOK_MS: f32 = 64.0;
+/// Lookahead of the `Growls` role while the spectral dip before the hit is on.
+pub const PRE_LOOK_MS: f32 = 170.0;
+/// The dip starts this long before the hit, is fully in by `PRE_FULL_MS` before it (the timing measured
+/// in SYFM drop 1) and is gone `PRE_RELEASE_MS` after it, where the duck has taken over.
+pub const PRE_START_MS: f32 = 160.0;
+pub const PRE_FULL_MS: f32 = 75.0;
+pub const PRE_RELEASE_MS: f32 = 30.0;
+/// The hit is read over its first this many ms, as it will be after a ceiling at full scale.
+pub const PRE_HIT_MS: f32 = 80.0;
+/// The bands of the dip: bells half an octave apart from 300 Hz to 9.6 kHz.
+pub const PRE_BANDS: usize = 11;
+pub const PRE_F0_HZ: f32 = 300.0;
+pub const PRE_Q: f64 = 2.87;
+/// Bands more than this far under the hit's loudest band are left alone; full weight within `PRE_FULL_DB`.
+pub const PRE_SPAN_DB: f32 = 18.0;
+pub const PRE_FULL_DB: f32 = 9.0;
 /// The gain goes down over this long, ending `before_ms` ahead of the clap.
 pub const FADE_MS: f32 = 5.0;
 /// The reference point of the timings ("the hit") lies this long after the detector fires.
@@ -228,6 +254,26 @@ impl Bq {
         self.b2 = (1.0 - al * a) / a0;
         self.a1 = -2.0 * c / a0;
         self.a2 = (1.0 - al / a) / a0;
+    }
+    /// A band-pass with 0 dB at `f0`.
+    fn bandpass(&mut self, sr: f64, f0: f64, q: f64) {
+        let w = 2.0 * std::f64::consts::PI * f0 / sr;
+        let (c, s) = (w.cos(), w.sin());
+        let al = s / (2.0 * q);
+        let a0 = 1.0 + al;
+        self.b0 = al / a0;
+        self.b1 = 0.0;
+        self.b2 = -al / a0;
+        self.a1 = -2.0 * c / a0;
+        self.a2 = (1.0 - al) / a0;
+    }
+    /// The gain of the filter at `f`, in dB.
+    fn db_at(&self, sr: f64, f: f64) -> f64 {
+        let w = 2.0 * std::f64::consts::PI * f / sr;
+        let (c1, s1, c2, s2) = (w.cos(), w.sin(), (2.0 * w).cos(), (2.0 * w).sin());
+        let (nr, ni) = (self.b0 + self.b1 * c1 + self.b2 * c2, -self.b1 * s1 - self.b2 * s2);
+        let (dr, di) = (1.0 + self.a1 * c1 + self.a2 * c2, -self.a1 * s1 - self.a2 * s2);
+        10.0 * ((nr * nr + ni * ni) / (dr * dr + di * di)).log10()
     }
     #[inline]
     fn run(&mut self, x: f64) -> f64 {
@@ -360,6 +406,27 @@ pub struct Space {
     dpos: usize,
     gain: f32,
     slew: f32,
+    /// Lookahead of the plain roles and of the growls with the dip before the hit.
+    look_short: usize,
+    look_long: usize,
+    /// The dip before the hit: the bells per channel, the band-passes that read the hit (from the
+    /// sidechain) and the signal itself, what they read, and the dip per band.
+    pre_bell: [[Bq; PRE_BANDS]; 2],
+    pre_sc: [Bq; PRE_BANDS],
+    pre_in: [Bq; PRE_BANDS],
+    pre_acc: [f64; PRE_BANDS],
+    pre_hit: [f64; PRE_BANDS],
+    pre_have: bool,
+    pre_run: [f64; PRE_BANDS],
+    pre_run_k: f64,
+    /// Wanted dip per band (dB, negative) and the bell gains that produce it.
+    pre_want: [f64; PRE_BANDS],
+    pre_gain: [f64; PRE_BANDS],
+    pre_applied: [f64; PRE_BANDS],
+    /// Turns wanted dips at the band centres into bell gains (the bells overlap).
+    pre_inv: [[f64; PRE_BANDS]; PRE_BANDS],
+    /// Deepest dip being applied now, dB (0 when idle).
+    pub pre_db: f32,
     /// Number of triggers so far (for the editor and tests).
     pub triggers: u32,
     /// Lowest gain applied in the last block, dB (0 when idle).
@@ -369,6 +436,7 @@ pub struct Space {
 impl Space {
     pub fn new(sample_rate: f32) -> Self {
         let look = (LOOK_MS * sample_rate / 1000.0).round() as usize;
+        let look_long = (PRE_LOOK_MS * sample_rate / 1000.0).round() as usize;
         let clook = (BODY_FIR_HALF_MS * sample_rate / 1000.0).round() as usize;
         let mut s = Space {
             sr: sample_rate,
@@ -404,7 +472,23 @@ impl Space {
             trig_level: 0.0,
             since: usize::MAX / 2,
             look,
-            delay: [vec![0.0; look.max(1)], vec![0.0; look.max(1)]],
+            look_short: look,
+            look_long,
+            pre_bell: [[Bq::default(); PRE_BANDS]; 2],
+            pre_sc: [Bq::default(); PRE_BANDS],
+            pre_in: [Bq::default(); PRE_BANDS],
+            pre_acc: [0.0; PRE_BANDS],
+            pre_hit: [0.0; PRE_BANDS],
+            pre_have: false,
+            pre_run: [0.0; PRE_BANDS],
+            pre_run_k: 1.0 - (-1.0f64 / (0.080 * sample_rate as f64)).exp(),
+            pre_want: [0.0; PRE_BANDS],
+            pre_gain: [0.0; PRE_BANDS],
+            pre_applied: [0.0; PRE_BANDS],
+            pre_inv: [[0.0; PRE_BANDS]; PRE_BANDS],
+            pre_db: 0.0,
+            // room for the longer lookahead, so switching the dip on allocates nothing
+            delay: [vec![0.0; look_long.max(1)], vec![0.0; look_long.max(1)]],
             dpos: 0,
             gain: 1.0,
             // 0.3 ms: only there so a retrigger in the middle of a curve cannot click
@@ -421,14 +505,87 @@ impl Space {
         s.cen_m[0].highpass(sample_rate as f64, CENTRE_LO_HZ as f64, q);
         s.cen_m[1].lowpass(sample_rate as f64, (CENTRE_HI_HZ as f64).min(0.45 * sample_rate as f64), q);
         s.cen_s = s.cen_m;
+        s.pre_setup();
         s.update(&SpaceSettings::default());
         s
+    }
+
+    fn pre_centre(&self, b: usize) -> f64 {
+        (PRE_F0_HZ as f64 * 2f64.powf(b as f64 / 2.0)).min(0.45 * self.sr as f64)
+    }
+
+    /// The band-passes, flat bells, and the matrix that undoes the overlap of the bells.
+    fn pre_setup(&mut self) {
+        let sr = self.sr as f64;
+        let mut a = [[0.0f64; PRE_BANDS]; PRE_BANDS];
+        for j in 0..PRE_BANDS {
+            let f = self.pre_centre(j);
+            self.pre_sc[j].bandpass(sr, f, PRE_Q);
+            self.pre_in[j].bandpass(sr, f, PRE_Q);
+            // what a 6 dB cut in band j does at the centre of every band, per dB of cut
+            let mut bell = Bq::default();
+            bell.peaking(sr, f, PRE_Q, -6.0);
+            for i in 0..PRE_BANDS {
+                a[i][j] = bell.db_at(sr, self.pre_centre(i)) / -6.0;
+            }
+            for ch in 0..2 {
+                self.pre_bell[ch][j].peaking(sr, f, PRE_Q, 0.0);
+            }
+        }
+        // invert by Gauss-Jordan (the matrix is strongly diagonal)
+        let mut inv = [[0.0f64; PRE_BANDS]; PRE_BANDS];
+        for i in 0..PRE_BANDS {
+            inv[i][i] = 1.0;
+        }
+        for c in 0..PRE_BANDS {
+            let p = a[c][c];
+            for k in 0..PRE_BANDS {
+                a[c][k] /= p;
+                inv[c][k] /= p;
+            }
+            for r in 0..PRE_BANDS {
+                if r != c {
+                    let m = a[r][c];
+                    for k in 0..PRE_BANDS {
+                        a[r][k] -= m * a[c][k];
+                        inv[r][k] -= m * inv[c][k];
+                    }
+                }
+            }
+        }
+        self.pre_inv = inv;
+    }
+
+    /// Works out the dip for the coming hit from what the last hits were and what the signal is now.
+    fn pre_plan(&mut self) {
+        if !self.pre_have {
+            self.pre_want = [0.0; PRE_BANDS];
+            self.pre_gain = [0.0; PRE_BANDS];
+            return;
+        }
+        let db = |p: f64| 10.0 * (p + 1e-20).log10();
+        let top = self.pre_hit.iter().cloned().fold(f64::MIN, f64::max);
+        let (margin, cap) = (self.cur.pre_margin_db as f64, self.cur.pre_cap_db.max(0.0) as f64);
+        for b in 0..PRE_BANDS {
+            let (h, r) = (db(self.pre_hit[b]), db(self.pre_run[b]));
+            let w = ((h - (db(top) - PRE_SPAN_DB as f64)) / PRE_FULL_DB as f64).clamp(0.0, 1.0);
+            self.pre_want[b] = w * ((h - margin) - r).clamp(-cap, 0.0);
+        }
+        for i in 0..PRE_BANDS {
+            let mut g = 0.0;
+            for j in 0..PRE_BANDS {
+                g += self.pre_inv[i][j] * self.pre_want[j];
+            }
+            // cuts only, and never deeper than the cap asks for anywhere
+            self.pre_gain[i] = g.clamp(-cap, 0.0);
+        }
     }
 
     /// Latency in samples for the given role.
     pub fn latency(&self, role: SpaceRole) -> u32 {
         match role {
-            SpaceRole::Growls | SpaceRole::Sub => self.look as u32,
+            SpaceRole::Growls if self.cur.pre_on => self.look_long as u32,
+            SpaceRole::Growls | SpaceRole::Sub => self.look_short as u32,
             SpaceRole::ClapTail => self.clook as u32,
             SpaceRole::Off => 0,
         }
@@ -477,6 +634,20 @@ impl Space {
         self.dpos = 0;
         self.gain = 1.0;
         self.gain_db = 0.0;
+        for b in self.pre_sc.iter_mut().chain(self.pre_in.iter_mut()) {
+            b.clear();
+        }
+        for ch in self.pre_bell.iter_mut() {
+            for b in ch.iter_mut() {
+                b.clear();
+            }
+        }
+        self.pre_acc = [0.0; PRE_BANDS];
+        self.pre_run = [0.0; PRE_BANDS];
+        self.pre_have = false;
+        self.pre_want = [0.0; PRE_BANDS];
+        self.pre_gain = [0.0; PRE_BANDS];
+        self.pre_db = 0.0;
     }
 
     pub fn update(&mut self, s: &SpaceSettings) {
@@ -499,7 +670,12 @@ impl Space {
                 b.clear();
             }
         }
-        if s.role != self.cur.role {
+        let long = s.role == SpaceRole::Growls && s.pre_on;
+        let look = if long { self.look_long } else { self.look_short };
+        if s.role != self.cur.role || look != self.look {
+            self.look = look;
+            self.pre_have = false;
+            self.pre_gain = [0.0; PRE_BANDS];
             // the delay only runs for some roles: start it empty so nothing stale comes out
             for d in self.delay.iter_mut() {
                 d.fill(0.0);
@@ -652,6 +828,10 @@ impl Space {
         let split = matches!(role, SpaceRole::Growls | SpaceRole::ClapTail);
         let ms_per_sample = 1000.0 / self.sr;
         let mut min_gain = 1.0f32;
+        let pre = role == SpaceRole::Growls && self.cur.pre_on;
+        let pre_hit_len = (PRE_HIT_MS * self.sr / 1000.0) as usize;
+        let pre_start = look.saturating_sub((PRE_START_MS * self.sr / 1000.0) as usize);
+        let mut pre_deep = 0.0f64;
         for i in 0..len {
             // trigger
             let trig = if keyed || (role == SpaceRole::ClapTail && self.cur.tail_keyed) {
@@ -681,6 +861,27 @@ impl Space {
                 self.since = 0;
                 self.trig_level = self.env;
                 self.triggers = self.triggers.wrapping_add(1);
+                self.pre_acc = [0.0; PRE_BANDS];
+            }
+            if pre {
+                // the hit as it will be after a ceiling at full scale, band by band, over its first 80 ms
+                let sc = (trig as f64).clamp(-1.0, 1.0);
+                for b in 0..PRE_BANDS {
+                    let y = self.pre_sc[b].run(sc);
+                    if self.since < pre_hit_len {
+                        self.pre_acc[b] += y * y;
+                    }
+                }
+                if self.since + 1 == pre_hit_len {
+                    for b in 0..PRE_BANDS {
+                        let new = self.pre_acc[b] / pre_hit_len as f64;
+                        self.pre_hit[b] = if self.pre_have { 0.5 * self.pre_hit[b] + 0.5 * new } else { new };
+                    }
+                    self.pre_have = true;
+                    self.pre_plan();
+                } else if self.since == pre_start {
+                    self.pre_plan();
+                }
             }
 
             // gain for the sample that leaves the delay now
@@ -728,10 +929,36 @@ impl Space {
                 }
             }
 
+            // the dip before the hit: how far it is in for the sample that leaves the delay now
+            if pre {
+                let e32: f32 = if self.since > (self.sr as usize) * 4 || u < -PRE_START_MS || u >= PRE_RELEASE_MS {
+                    0.0
+                } else if u < -PRE_FULL_MS {
+                    (u + PRE_START_MS) / (PRE_START_MS - PRE_FULL_MS)
+                } else if u < 0.0 {
+                    1.0
+                } else {
+                    1.0 - u / PRE_RELEASE_MS
+                };
+                let e = e32 as f64;
+                for b in 0..PRE_BANDS {
+                    let g = self.pre_gain[b] * e;
+                    pre_deep = pre_deep.min(self.pre_want[b] * e);
+                    if (g - self.pre_applied[b]).abs() > 0.05 || (g == 0.0 && self.pre_applied[b] != 0.0) {
+                        self.pre_applied[b] = g;
+                        let f = self.pre_centre(b);
+                        for ch in 0..2 {
+                            self.pre_bell[ch][b].peaking(self.sr as f64, f, PRE_Q, g);
+                        }
+                    }
+                }
+            }
+            let mut pre_mono = 0.0f64;
             for ch in 0..nch {
                 let x = if keyed {
                     let y = self.delay[ch][self.dpos];
                     self.delay[ch][self.dpos] = channels[ch][i];
+                    pre_mono += y as f64 / nch as f64;
                     y
                 } else if delayed {
                     let y = self.cdelay[ch][self.cpos];
@@ -755,6 +982,20 @@ impl Space {
                 } else {
                     g * x
                 };
+                if pre {
+                    let mut y = channels[ch][i] as f64;
+                    for b in self.pre_bell[ch].iter_mut() {
+                        y = b.run(y);
+                    }
+                    channels[ch][i] = y as f32;
+                }
+            }
+            if pre {
+                // what the signal carries in every band, before the dip, over the last 80 ms or so
+                for b in 0..PRE_BANDS {
+                    let y = self.pre_in[b].run(pre_mono);
+                    self.pre_run[b] += (y * y - self.pre_run[b]) * self.pre_run_k;
+                }
             }
             // tail to centre, on what the body and tail stages produced: sides of the tail down, then both
             // up by whatever keeps the band's stereo power where it was
@@ -882,6 +1123,7 @@ impl Space {
             self.since = self.since.saturating_add(1);
         }
         self.gain_db = 20.0 * min_gain.max(1e-6).log10();
+        self.pre_db = pre_deep as f32;
     }
 }
 
@@ -1387,6 +1629,86 @@ mod tests {
         let late = hit + ms(200.0);
         let err = l[late..].iter().zip(&x[late..]).chain(r[late..].iter().zip(&x[late..])).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
         assert!(err < 1e-4, "still moving after the body: {err}");
+    }
+
+    /// Level of `hz` in `x` (dB of the amplitude), by correlation.
+    fn tone_db(x: &[f32], hz: f32) -> f32 {
+        let (mut a, mut b) = (0.0f64, 0.0f64);
+        for (i, v) in x.iter().enumerate() {
+            let w = 2.0 * std::f64::consts::PI * hz as f64 * i as f64 / SR as f64;
+            a += *v as f64 * w.sin();
+            b += *v as f64 * w.cos();
+        }
+        (20.0 * ((2.0 / x.len() as f64) * (a * a + b * b).sqrt()).log10()) as f32
+    }
+
+    /// A hit with its energy around `hz` only, far over full scale like a real clap bus.
+    fn hit_at(n: usize, at: &[usize], hz: f32) -> Vec<f32> {
+        let mut x = vec![0.0f32; n];
+        for &a in at {
+            for i in 0..ms(90.0) {
+                let t = i as f32 / SR;
+                // a bright click so the detector fires, then the body
+                let click = if i < ms(3.0) { 0.9 * (2.0 * std::f32::consts::PI * 6000.0 * t).sin() } else { 0.0 };
+                x[a + i] += 4.0 * (-t / 0.05).exp() * (2.0 * std::f32::consts::PI * hz * t).sin() + click;
+            }
+        }
+        x
+    }
+
+    #[test]
+    fn the_dip_before_the_hit_takes_out_only_the_bands_the_hit_needs() {
+        let n = ms(4000.0);
+        // growl: a tone where the hit lives (600 Hz) and one where it does not (4.8 kHz), both loud
+        let main: Vec<f32> = tone(n, 600.0, 1.0).iter().zip(tone(n, 4800.0, 1.0)).map(|(a, b)| a + b).collect();
+        let hits = [ms(800.0), ms(1650.0), ms(2500.0), ms(3350.0)];
+        let side = hit_at(n, &hits, 600.0);
+        let s = SpaceSettings { role: SpaceRole::Growls, depth_db: 0.0, pre_on: true, ..Default::default() };
+        let (y, sp) = run_with(s, &main, &side);
+        assert_eq!(sp.latency(SpaceRole::Growls), ms(PRE_LOOK_MS) as u32);
+        let look = ms(PRE_LOOK_MS);
+        // 60 to 10 ms before the last hit (the detector fires on the click; the hit is 2.9 ms later)
+        let hit = hits[3] + look + ms(HIT_AFTER_TRIGGER_MS);
+        let w = &y[hit - ms(60.0)..hit - ms(10.0)];
+        let far = &y[hit - ms(400.0)..hit - ms(250.0)];
+        // after a ceiling at full scale the hit carries about -2 dB in its band and the growl -3 dB, so
+        // the growl has to come down by about 7 dB to sit 8 dB under the hit
+        let down = tone_db(far, 600.0) - tone_db(w, 600.0);
+        assert!(down > 5.0 && down < 9.5, "600 Hz came down {down:.1} dB");
+        let high = tone_db(far, 4800.0) - tone_db(w, 4800.0);
+        assert!(high.abs() < 0.7, "4.8 kHz moved {high:.2} dB");
+        // well away from the hits nothing is touched
+        assert!(tone_db(far, 600.0).abs() < 0.3, "{:.2}", tone_db(far, 600.0));
+        // and it is back 60 ms after the hit
+        let after = &y[hit + ms(60.0)..hit + ms(200.0)];
+        assert!(tone_db(after, 600.0).abs() < 0.5, "{:.2}", tone_db(after, 600.0));
+    }
+
+    #[test]
+    fn a_growl_already_well_under_the_hit_is_left_alone() {
+        let n = ms(4000.0);
+        let main = tone(n, 600.0, 0.05);
+        let hits = [ms(800.0), ms(1650.0), ms(2500.0), ms(3350.0)];
+        let side = hit_at(n, &hits, 600.0);
+        let s = SpaceSettings { role: SpaceRole::Growls, depth_db: 0.0, pre_on: true, ..Default::default() };
+        let (y, _) = run_with(s, &main, &side);
+        let hit = hits[3] + ms(PRE_LOOK_MS) + ms(HIT_AFTER_TRIGGER_MS);
+        let d = tone_db(&y[hit - ms(400.0)..hit - ms(250.0)], 600.0) - tone_db(&y[hit - ms(60.0)..hit - ms(10.0)], 600.0);
+        assert!(d.abs() < 0.5, "moved {d:.2} dB");
+    }
+
+    #[test]
+    fn with_the_dip_off_the_latency_and_the_sound_are_as_before() {
+        let n = ms(2000.0);
+        let main = tone(n, 600.0, 0.5);
+        let side = hit_at(n, &[ms(800.0)], 600.0);
+        let s = SpaceSettings { role: SpaceRole::Growls, depth_db: 0.0, ..Default::default() };
+        let (y, sp) = run_with(s, &main, &side);
+        assert_eq!(sp.latency(SpaceRole::Growls), ms(LOOK_MS) as u32);
+        let look = ms(LOOK_MS);
+        for i in ms(100.0)..n - look {
+            assert!((y[i + look] - main[i]).abs() < 1e-4, "sample {i}");
+        }
     }
 
     #[test]

@@ -56,6 +56,13 @@ pub struct ClapSpaceParams {
     pub sub_hold: FloatParam,
     #[id = "sub_back"]
     pub sub_back: FloatParam,
+    /// Growls: the spectral dip before the hit (see `SpaceSettings::pre_on`).
+    #[id = "pre"]
+    pub pre: BoolParam,
+    #[id = "pre_margin"]
+    pub pre_margin: FloatParam,
+    #[id = "pre_cap"]
+    pub pre_cap: FloatParam,
 }
 
 fn db(name: &str, default: f32, min: f32, max: f32) -> FloatParam {
@@ -75,7 +82,7 @@ fn ms(name: &str, default: f32, min: f32, max: f32) -> FloatParam {
 impl Default for ClapSpaceParams {
     fn default() -> Self {
         ClapSpaceParams {
-            editor_state: ViziaState::new(|| (380, 760)),
+            editor_state: ViziaState::new(|| (380, 880)),
             on: BoolParam::new("On", true),
             job: EnumParam::new("Job", Job::Growls),
             easy: BoolParam::new("Easy", false),
@@ -101,6 +108,9 @@ impl Default for ClapSpaceParams {
                 .with_value_to_string(formatters::v2s_f32_rounded(0)),
             sub_hold: ms("Sub down until", 55.0, 6.0, 300.0),
             sub_back: ms("Sub full at", 130.0, 10.0, 600.0),
+            pre: BoolParam::new("Dip before the hit", false),
+            pre_margin: db("Stay under the hit by", 8.0, 0.0, 20.0),
+            pre_cap: db("Dip at most", 18.0, 0.0, 30.0),
         }
     }
 }
@@ -146,6 +156,9 @@ impl ClapSpaceParams {
             soft2_until_ms: soft2_to,
             sub_hold_ms: self.sub_hold.value(),
             sub_back_ms: self.sub_back.value(),
+            pre_on: self.pre.value(),
+            pre_margin_db: self.pre_margin.value(),
+            pre_cap_db: self.pre_cap.value(),
             ..SpaceSettings::default()
         }
     }
@@ -157,6 +170,8 @@ pub struct Status {
     pub claps: AtomicU32,
     /// Lowest gain of the last block, in tenths of a dB.
     pub gain_tenths: AtomicI32,
+    /// Deepest dip before the hit in the last block, in tenths of a dB.
+    pub pre_tenths: AtomicI32,
 }
 
 pub struct ClapSpace {
@@ -250,10 +265,19 @@ impl Plugin for ClapSpace {
                 Label::new(cx, "Sub (when Job is Sub)").height(Pixels(26.0)).top(Pixels(8.0));
                 row(cx, "Down until", |p| &p.sub_hold);
                 row(cx, "Full at", |p| &p.sub_back);
+                Label::new(cx, "DIP BEFORE THE HIT (growls; key = the drums bus)").height(Pixels(26.0)).top(Pixels(8.0));
+                row(cx, "Dip before the hit", |p| &p.pre);
+                row(cx, "Stay under the hit by", |p| &p.pre_margin);
+                row(cx, "Dip at most", |p| &p.pre_cap);
                 Label::new(
                     cx,
                     Data::status.map(|s| {
-                        format!("claps seen {}    gain now {:+.1} dB", s.claps.load(Ordering::Relaxed), s.gain_tenths.load(Ordering::Relaxed) as f32 / 10.0)
+                        format!(
+                            "claps seen {}    gain now {:+.1} dB    dip now {:+.1} dB",
+                            s.claps.load(Ordering::Relaxed),
+                            s.gain_tenths.load(Ordering::Relaxed) as f32 / 10.0,
+                            s.pre_tenths.load(Ordering::Relaxed) as f32 / 10.0
+                        )
                     }),
                 )
                 .height(Pixels(30.0))
@@ -298,6 +322,7 @@ impl Plugin for ClapSpace {
         space.process(buffer.as_slice(), sc, len);
         self.status.claps.store(space.triggers, Ordering::Relaxed);
         self.status.gain_tenths.store((space.gain_db * 10.0).round() as i32, Ordering::Relaxed);
+        self.status.pre_tenths.store((space.pre_db * 10.0).round() as i32, Ordering::Relaxed);
         ProcessStatus::Normal
     }
 }

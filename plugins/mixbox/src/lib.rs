@@ -98,6 +98,8 @@ static OTHER_C: Slot = Slot::new();
 #[allow(clippy::declare_interior_mutable_const)]
 const NO_CUTS: [AtomicU32; CELLS] = [EMPTY; CELLS];
 static CUT: [[AtomicU32; CELLS]; 2] = [NO_CUTS; 2];
+/// The cell painted last (bus * CELLS + cell, or u32::MAX), for the readout under the box.
+static LAST_PAINT: AtomicU32 = AtomicU32::new(u32::MAX);
 /// Counts every change to the cuts, so the copy that owns them knows to keep them with the project.
 static CUT_REV: AtomicU32 = AtomicU32::new(0);
 /// How far the picture is from each carving copy's own clock, in fine steps (its delay against the master
@@ -493,11 +495,15 @@ fn lines(p: &MixBoxParams) -> [String; 6] {
             format!("{n} spots, deepest {:.0} dB", -deep)
         }
     };
-    let carving = format!(
-        "Carved out: growls {}; sub {}. Set Carve, then click or drag in the box (shift or right click puts a spot back)",
-        cut_of(0),
-        cut_of(1)
-    );
+    let last = LAST_PAINT.load(Ordering::Relaxed) as usize;
+    let last = if last < 2 * CELLS {
+        let (k, i) = (last / CELLS, last % CELLS);
+        let v = f32::from_bits(CUT[k][i].load(Ordering::Relaxed));
+        format!(" Last: {} {}, column {}: {:.0} dB.", if k == 0 { "growls" } else { "sub" }, ROW_NAMES[i / COLS], i % COLS + 1, -v)
+    } else {
+        String::new()
+    };
+    let carving = format!("Carved out: growls {}; sub {}.{last} Shift or right click puts a spot back", cut_of(0), cut_of(1));
     [hit, run, lost_line, timing, carving, seen]
 }
 
@@ -506,6 +512,8 @@ struct Data {
     params: Arc<MixBoxParams>,
     lines: Vec<String>,
     tick: u64,
+    /// Where the two "clear cuts" switches stood at the last look: a change is one press.
+    clear_seen: [bool; 2],
 }
 
 enum Msg {
@@ -517,6 +525,18 @@ impl Model for Data {
         event.map(|e, _| match e {
             Msg::Tick => {
                 self.tick = self.tick.wrapping_add(1);
+                // the "clear cuts" switches also work while nothing plays (the audio side only looks
+                // while it is being run)
+                for (k, now) in [(0usize, self.params.clear_g.value()), (1usize, self.params.clear_s.value())] {
+                    if now != self.clear_seen[k] {
+                        self.clear_seen[k] = now;
+                        for c in CUT[k].iter() {
+                            c.store(0, Ordering::Relaxed);
+                        }
+                        LAST_PAINT.store(u32::MAX, Ordering::Relaxed);
+                        CUT_REV.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 if self.tick % 10 == 0 {
                     line_up(self.params.snap.value(), self.params.nudge.value());
                 }
@@ -534,16 +554,13 @@ impl Model for Data {
 /// One box: the mix (drums, growl and sub in their colours, with the collisions framed) or the reference.
 struct BoxView {
     reference: bool,
-    /// Painting: the button is down, and the cell painted last (so a drag paints each cell once).
-    drag: bool,
+    /// Painting: the cell painted last (so a drag paints each cell once).
     last: Option<(usize, usize)>,
-    /// When a cell was last painted: one click can arrive as two events, and must only count once.
-    last_at: Option<Instant>,
 }
 
 impl BoxView {
     fn new(cx: &mut Context, reference: bool) -> Handle<'_, Self> {
-        Self { reference, drag: false, last: None, last_at: None }.build(cx, |cx| {
+        Self { reference, last: None }.build(cx, |cx| {
             Binding::new(cx, Data::tick, |cx, _| cx.needs_redraw());
         })
     }
@@ -569,8 +586,9 @@ fn strength(db: f32) -> f32 {
 }
 
 impl BoxView {
-    /// Cuts (or puts back) the cell under the mouse on the bus chosen with "Carve".
-    fn paint(&mut self, cx: &mut EventContext, erase: bool) {
+    /// Cuts (or puts back) the cell under the mouse on the bus chosen with "Carve". `press` = a new
+    /// click (always counts); otherwise a drag, which paints a cell only when the mouse enters it.
+    fn paint(&mut self, cx: &mut EventContext, erase: bool, press: bool) {
         let b = cx.cache.get_bounds(cx.current());
         let (x, y) = (cx.mouse().cursorx, cx.mouse().cursory);
         if b.w <= 0.0 || b.h <= 0.0 || x < b.x || y < b.y || x >= b.x + b.w || y >= b.y + b.h {
@@ -578,16 +596,10 @@ impl BoxView {
         }
         let col = ((((x - b.x) / b.w) * COLS as f32) as usize).min(COLS - 1);
         let row = BANDS - 1 - ((((y - b.y) / b.h) * BANDS as f32) as usize).min(BANDS - 1);
-        if self.last == Some((row, col)) {
+        if !press && self.last == Some((row, col)) {
             return;
         }
-        if let Some(t) = self.last_at {
-            if !self.drag && t.elapsed() < Duration::from_millis(60) {
-                return;
-            }
-        }
         self.last = Some((row, col));
-        self.last_at = Some(Instant::now());
         let params = Data::params.get(cx);
         let k = match params.carve.value() {
             Carve::Off => return,
@@ -598,6 +610,7 @@ impl BoxView {
         let old = f32::from_bits(cell.load(Ordering::Relaxed));
         let new = if erase { 0.0 } else { (old - params.cut_step.value()).max(-MAX_CUT_DB) };
         cell.store(new.to_bits(), Ordering::Relaxed);
+        LAST_PAINT.store((k * CELLS + row * COLS + col) as u32, Ordering::Relaxed);
         CUT_REV.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -612,33 +625,23 @@ impl View for BoxView {
             return;
         }
         event.map(|window_event, meta| match window_event {
-            // quick clicks on one cell arrive as double and triple clicks: each is one more cut
+            // every press is one cut; quick presses on one spot arrive as double and triple clicks
             WindowEvent::MouseDown(MouseButton::Left)
             | WindowEvent::MouseDoubleClick(MouseButton::Left)
             | WindowEvent::MouseTripleClick(MouseButton::Left) => {
-                self.last = None;
                 let erase = cx.modifiers().shift();
-                self.paint(cx, erase);
-                self.drag = true;
-                cx.capture();
+                self.paint(cx, erase, true);
                 meta.consume();
             }
             WindowEvent::MouseDown(MouseButton::Right) => {
-                self.last = None;
-                self.paint(cx, true);
+                self.paint(cx, true, true);
                 meta.consume();
             }
-            WindowEvent::MouseUp(MouseButton::Left) => {
-                if self.drag {
-                    self.drag = false;
-                    cx.release();
-                    meta.consume();
-                }
-            }
+            // dragging with the button held paints every cell the mouse enters, once
             WindowEvent::MouseMove(_, _) => {
-                if self.drag {
+                if cx.mouse().left.state == MouseButtonState::Pressed {
                     let erase = cx.modifiers().shift();
-                    self.paint(cx, erase);
+                    self.paint(cx, erase, false);
                 }
             }
             _ => {}
@@ -799,7 +802,7 @@ impl Plugin for MixBox {
         create_vizia_editor(self.params.editor_state.clone(), ViziaTheming::Custom, move |cx, _| {
             assets::register_noto_sans_light(cx);
             assets::register_noto_sans_thin(cx);
-            Data { params: params.clone(), lines: lines(&params).to_vec(), tick: 0 }.build(cx);
+            Data { params: params.clone(), lines: lines(&params).to_vec(), tick: 0, clear_seen: [params.clear_g.value(), params.clear_s.value()] }.build(cx);
 
             // the boxes change without anybody touching the window, so it refreshes itself
             let state = state_for_ticker.clone();

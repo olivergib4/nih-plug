@@ -55,3 +55,22 @@ measures after its own cut, so the box shows the bus as it now is. The cuts are 
 the copy on the carved bus. They repeat every bar: automate "Clear growl cuts" or the device's on switch
 for sections that should not have them. The timing of the cuts comes from the Master copy lining the
 buses up, so keep one on the master.
+
+## 1.2.0: the stack, a rule, and cuts that follow the song
+
+- **Stack view** ("Draw": Stack against the ceiling, the default). Every spot is a container whose top is
+  full scale. It is filled as far as the master lets the mix through, split by who sent how much (blue
+  drums, green sub, orange growl, violet other); what the master throws away sits on top in red. Point
+  at a spot and the line under the box reads every bus there and what the master does with it.
+- **A rule: give way to the sidechain.** Feed the growls to the sidechain of the copy on the sub and set
+  "Give way to the sidechain by". While the growls (250 Hz to 8 kHz) are within 12 dB of their loudest the
+  sub steps back, fully at their loudest; where they rest the sub is back in full. No latency. On
+  distructo, up to 4 dB: growl mids heard +0.8 dB, growl top end through the master 77% -> 84%, for a sub
+  1.4 dB down between hits (a sub turned down all the time needs about 3 dB for the same).
+- **Cuts follow the song.** "Cuts repeat every" 1, 2, 4 or 8 bars, counted from the start of the song. The
+  box shows and paints the bar the song is in (also while stopped), so the fourth and eighth bar of a
+  drop can be cut differently. "Cuts on (this copy)" on the growls' or the sub's copy can be automated,
+  so the cuts only work where the arrangement says so.
+- Ctrl-click sets a whole row (a bus out of one range for the whole bar), Alt-click a whole column (out
+  of one moment in every range).
+- With cuts longer than one bar the box shows the bar just played instead of an average of the last few.

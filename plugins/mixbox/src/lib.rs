@@ -537,11 +537,13 @@ struct BoxView {
     /// Painting: the button is down, and the cell painted last (so a drag paints each cell once).
     drag: bool,
     last: Option<(usize, usize)>,
+    /// When a cell was last painted: one click can arrive as two events, and must only count once.
+    last_at: Option<Instant>,
 }
 
 impl BoxView {
     fn new(cx: &mut Context, reference: bool) -> Handle<'_, Self> {
-        Self { reference, drag: false, last: None }.build(cx, |cx| {
+        Self { reference, drag: false, last: None, last_at: None }.build(cx, |cx| {
             Binding::new(cx, Data::tick, |cx, _| cx.needs_redraw());
         })
     }
@@ -579,7 +581,13 @@ impl BoxView {
         if self.last == Some((row, col)) {
             return;
         }
+        if let Some(t) = self.last_at {
+            if !self.drag && t.elapsed() < Duration::from_millis(60) {
+                return;
+            }
+        }
         self.last = Some((row, col));
+        self.last_at = Some(Instant::now());
         let params = Data::params.get(cx);
         let k = match params.carve.value() {
             Carve::Off => return,
@@ -608,11 +616,11 @@ impl View for BoxView {
             WindowEvent::MouseDown(MouseButton::Left)
             | WindowEvent::MouseDoubleClick(MouseButton::Left)
             | WindowEvent::MouseTripleClick(MouseButton::Left) => {
-                self.drag = true;
                 self.last = None;
-                cx.capture();
                 let erase = cx.modifiers().shift();
                 self.paint(cx, erase);
+                self.drag = true;
+                cx.capture();
                 meta.consume();
             }
             WindowEvent::MouseDown(MouseButton::Right) => {
@@ -1044,7 +1052,9 @@ impl Plugin for MixBox {
             let (mut l, mut r) = (main[0][i], main[right][i]);
             if let (Some((k, _)), Some(carver)) = (owner, self.carver.as_mut()) {
                 if i % 16 == 0 {
-                    let p = (col as i32 + shift).rem_euclid(FINE as i32) as usize / SUBS;
+                    // three steps (13 ms) early: the cut takes a few ms to come in, and on distructo a
+                    // painted cell was otherwise heard about a third of a column late
+                    let p = (col as i32 + shift + 3).rem_euclid(FINE as i32) as usize / SUBS;
                     let mut want = [0.0f32; BANDS];
                     for b in 0..BANDS {
                         want[b] = f32::from_bits(CUT[k][b * COLS + p].load(Ordering::Relaxed));

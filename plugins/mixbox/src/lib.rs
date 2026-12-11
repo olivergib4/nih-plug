@@ -150,9 +150,12 @@ pub struct MixBoxParams {
     /// In the run-up to a drum, the growl has to be this far under that drum.
     #[id = "runup"]
     pub runup: FloatParam,
-    /// Moves the picture so the hardest drum hit sits on a beat line (the copies hear the song late).
+    /// Moves the picture so the kick sits on beat 1 (the copies hear the song late).
     #[id = "snap"]
     pub snap: BoolParam,
+    /// Moves the picture on by this many half beats, for a pattern whose kick is not on beat 1.
+    #[id = "nudge"]
+    pub nudge: IntParam,
     /// A Reference copy stops listening and keeps its box.
     #[id = "hold"]
     pub hold: BoolParam,
@@ -173,12 +176,13 @@ impl Default for MixBoxParams {
                 .with_value_to_string(formatters::v2s_f32_rounded(1))
         };
         MixBoxParams {
-            editor_state: ViziaState::new(|| (900, 840)),
+            editor_state: ViziaState::new(|| (900, 872)),
             role: EnumParam::new("This is", Role::Drums),
             view: EnumParam::new("Show", Show::Whole),
             margin: db("Drums ahead at the hit", 10.0),
             runup: db("Drums ahead in the run-up", 8.0),
-            snap: BoolParam::new("Line up with the beat", true),
+            snap: BoolParam::new("Kick on beat 1", true),
+            nudge: IntParam::new("Move the picture (half beats)", 0, IntRange::Linear { min: 0, max: 7 }),
             hold: BoolParam::new("Hold reference", false),
             clear: BoolParam::new("Clear", false),
             held: Arc::new(RwLock::new(Vec::new())),
@@ -227,7 +231,7 @@ fn picture(view: Show) -> Picture {
 
 /// Works out how late every bus is against the master and how late the whole picture is against the beat.
 /// Done by the window a couple of times a second, never while audio runs.
-fn line_up(snap: bool) {
+fn line_up(snap: bool, nudge: i32) {
     let (d, g, s, o) = (DRUMS.fine(Show::Whole), GROWLS.fine(Show::Whole), SUB.fine(Show::Whole), OTHER.fine(Show::Whole));
     let mut lag = [0usize; 5];
     if MASTER.seen() {
@@ -249,7 +253,8 @@ fn line_up(snap: bool) {
             moved[row * FINE + (t + lag[0]) % FINE] = d[row * FINE + t];
         }
     }
-    SNAP.store(if snap && DRUMS.seen() { beat_offset(&moved) } else { 0 }, Ordering::Relaxed);
+    let kick = if snap && DRUMS.seen() { beat_offset(&moved) } else { 0 };
+    SNAP.store(kick - nudge * (FINE / 8) as i32, Ordering::Relaxed);
 }
 
 /// How much quieter each cell leaves the master than the copies on the buses sent it in, in dB.
@@ -378,7 +383,7 @@ fn lines(p: &MixBoxParams) -> [String; 5] {
         String::from("Timing: not lined up. Every track hears the song late by a different amount; the Master copy is what lines them up")
     } else {
         format!(
-            "Timing: lined up from the master. Ahead of it: drums {:.0} ms, growls {:.0} ms, sub {:.0} ms. Picture moved {snap:.0} ms onto the beat",
+            "Timing: lined up from the master. Ahead of it: drums {:.0} ms, growls {:.0} ms, sub {:.0} ms. Picture moved back {snap:.0} ms (kick on beat 1)",
             ms(0),
             ms(1),
             ms(2)
@@ -404,7 +409,7 @@ impl Model for Data {
             Msg::Tick => {
                 self.tick = self.tick.wrapping_add(1);
                 if self.tick % 10 == 0 {
-                    line_up(self.params.snap.value());
+                    line_up(self.params.snap.value(), self.params.nudge.value());
                 }
                 if self.tick % 6 == 0 {
                     let l = lines(&self.params).to_vec();
@@ -640,9 +645,13 @@ impl Plugin for MixBox {
                 .height(Pixels(30.0))
                 .col_between(Pixels(20.0));
                 HStack::new(cx, |cx| {
+                    setting(cx, "Move the picture (half beats)", |p| &p.nudge);
+                })
+                .height(Pixels(30.0));
+                HStack::new(cx, |cx| {
                     ParamButton::new(cx, Data::params, |p| &p.hold).with_label("Hold reference").width(Pixels(180.0));
                     ParamButton::new(cx, Data::params, |p| &p.clear).with_label("Clear all boxes").width(Pixels(180.0));
-                    ParamButton::new(cx, Data::params, |p| &p.snap).with_label("Line up with the beat").width(Pixels(200.0));
+                    ParamButton::new(cx, Data::params, |p| &p.snap).with_label("Kick on beat 1").width(Pixels(160.0));
                 })
                 .height(Pixels(30.0))
                 .top(Pixels(4.0))

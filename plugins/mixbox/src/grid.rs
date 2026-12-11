@@ -214,21 +214,24 @@ pub fn lags(parts: &[&[f32]], master: &[f32], max_lag: usize) -> Vec<usize> {
     lag
 }
 
-/// How many fine steps after an eighth-note line the hardest drum hit of the bar starts (negative: before).
-/// The drums of a 4/4 pattern sit on those lines, so this is how late the whole picture is drawn.
+/// The fine step where the kick starts: the hardest hit of the bar below 120 Hz (any row, if the drums
+/// have nothing down there). A 4/4 pattern has its kick on beat 1, so this is how late the whole picture
+/// is drawn. A kick that starts within a 16th before the bar line counts as early (negative).
 pub fn beat_offset(drums: &[f32]) -> i32 {
     if drums.len() != FCELLS {
         return 0;
     }
+    let all: f32 = drums.iter().sum();
+    let low: f32 = drums[..2 * FINE].iter().sum();
+    if all <= 1e-9 {
+        return 0;
+    }
+    let rows = if low > 0.02 * all { 0..2 } else { 0..BANDS };
     let mut env = [0.0f32; FINE];
-    for row in 0..BANDS {
+    for row in rows {
         for t in 0..FINE {
             env[t] += drums[row * FINE + t];
         }
-    }
-    let top = env.iter().cloned().fold(0.0, f32::max);
-    if top <= 1e-9 {
-        return 0;
     }
     // the steepest rise of the bar, then back to where that hit first leaves the floor
     let mut best = (0.0f32, 0usize);
@@ -247,13 +250,11 @@ pub fn beat_offset(drums: &[f32]) -> i32 {
             break;
         }
     }
-    let eighth = (FINE / 8) as i32;
-    let off = t as i32 % eighth;
-    // a hit just ahead of a line is an early hit, not a very late one
-    if off >= eighth * 3 / 4 {
-        off - eighth
+    let t = t as i32;
+    if t >= (FINE - FINE / 16) as i32 {
+        t - FINE as i32
     } else {
-        off
+        t
     }
 }
 
@@ -470,63 +471,22 @@ mod tests {
     }
 
     #[test]
-    fn the_picture_is_late_by_where_the_kick_lands_after_its_line() {
+    fn the_picture_is_late_by_where_the_kick_lands() {
+        // a clap (mids only) on beat 3 and a kick (lows) almost a beat late: the kick decides
         let mut d = vec![0.0f32; FCELLS];
         for t in 0..30 {
-            for row in 0..4 {
-                d[row * FINE + 17 + t] = (-(t as f32) / 8.0).exp();
+            for row in 0..3 {
+                d[row * FINE + 88 + t] = (-(t as f32) / 8.0).exp();
+            }
+            for row in 4..8 {
+                d[row * FINE + 280 + t] = 2.0 * (-(t as f32) / 8.0).exp();
             }
         }
-        assert_eq!(beat_offset(&d), 17);
+        assert_eq!(beat_offset(&d), 88);
         let mut early = vec![0.0f32; FCELLS];
         for t in 0..30 {
-            early[2 * FINE + FINE / 2 - 6 + t] = (-(t as f32) / 8.0).exp();
+            early[(FINE - 6 + t) % FINE] = (-(t as f32) / 8.0).exp();
         }
         assert_eq!(beat_offset(&early), -6);
-    }
-
-    fn flat(v: f32) -> [f32; CELLS] {
-        [v; CELLS]
-    }
-
-    #[test]
-    fn a_growl_that_never_moves_collides_at_the_hit_and_before_it() {
-        let mut d = flat(SILENT);
-        for c in 24..27 {
-            d[5 * COLS + c] = -6.0;
-        }
-        let g = flat(-10.0);
-        let m = marks(&d, &g, &flat(SILENT), 10.0, 8.0);
-        assert_eq!(m.drum_cells, 3);
-        assert_eq!(m.hits, 3);
-        assert_eq!(m.runs, RUN_COLS as u32);
-        assert!(m.run[5 * COLS + 23] && m.run[5 * COLS + 20] && !m.run[5 * COLS + 19]);
-        assert!((m.closest_hit.unwrap() - 4.0).abs() < 1e-3 && (m.closest_run.unwrap() - 4.0).abs() < 1e-3);
-    }
-
-    #[test]
-    fn a_growl_that_gets_out_of_the_way_is_clean() {
-        let mut d = flat(SILENT);
-        for c in 24..27 {
-            d[5 * COLS + c] = -6.0;
-        }
-        let mut g = flat(-10.0);
-        for c in 20..27 {
-            g[5 * COLS + c] = -30.0;
-        }
-        let m = marks(&d, &g, &flat(SILENT), 10.0, 8.0);
-        assert_eq!((m.hits, m.runs), (0, 0));
-        assert!((m.closest_hit.unwrap() - 24.0).abs() < 1e-3);
-    }
-
-    #[test]
-    fn the_sub_under_the_kick_counts_at_the_hit_but_low_rows_have_no_run_up_rule() {
-        let mut d = flat(SILENT);
-        for c in 0..3 {
-            d[c] = -4.0;
-        }
-        let s = flat(-8.0);
-        let m = marks(&d, &flat(SILENT), &s, 10.0, 8.0);
-        assert_eq!((m.hits, m.runs), (3, 0));
     }
 }

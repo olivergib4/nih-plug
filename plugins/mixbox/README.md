@@ -31,3 +31,9 @@ For a reference, put a fourth copy on a reference track, set it to Reference, pl
 - **Lost level.** A new role, "Growl + sub bus" (last on that bus), splits the lost level into what the
   bus takes and what the master takes. Row figures are now the row's own totals. A copy hears its track
   before the track's fader, so a fader pulled down after a copy counts as lost level too.
+
+## 1.0.2
+
+- The picture is anchored by the kick (the hardest drum hit below 120 Hz) on beat 1 instead of by the
+  nearest eighth note: the chain in distructo is about 390 ms late, more than an eighth, and 1.0.1 drew
+  the hits on beats 2 and 4. "Move the picture (half beats)" is there for a pattern whose kick is elsewhere.

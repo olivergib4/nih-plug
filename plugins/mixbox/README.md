@@ -37,3 +37,11 @@ For a reference, put a fourth copy on a reference track, set it to Reference, pl
 - The picture is anchored by the kick (the hardest drum hit below 120 Hz) on beat 1 instead of by the
   nearest eighth note: the chain in distructo is about 390 ms late, more than an eighth, and 1.0.1 drew
   the hits on beats 2 and 4. "Move the picture (half beats)" is there for a pattern whose kick is elsewhere.
+
+## 1.0.3
+
+- The picture and the collision marks now judge every bus as it is after a ceiling at full scale (the
+  master clip), not as it leaves its bus: a clap that leaves the drums bus 24 dB over full scale does not
+  arrive that loud, so the old numbers made the drums look far further ahead than they are. Switch
+  "After the master ceiling" off to see the buses as they leave. Lost level is still counted on the buses
+  as they leave.

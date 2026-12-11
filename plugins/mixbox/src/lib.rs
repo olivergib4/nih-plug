@@ -83,6 +83,13 @@ static OTHER: Slot = Slot::new();
 /// The whole mix after the last device on the master, to see what the master takes away.
 static MASTER: Slot = Slot::new();
 static REFERENCE: Slot = Slot::new();
+/// The same buses as they are once a ceiling at full scale has cut them: what they can still be in the mix.
+/// A clap that leaves its bus 24 dB over full scale does not arrive that loud, so the picture and the
+/// collision marks are judged on these.
+static DRUMS_C: Slot = Slot::new();
+static GROWLS_C: Slot = Slot::new();
+static SUB_C: Slot = Slot::new();
+static OTHER_C: Slot = Slot::new();
 /// The growl + sub bus after its own devices: only used to say where level is lost.
 static BUS: Slot = Slot::new();
 /// How many fine steps later each bus shows up in the master than in its own copy: drums, growls, sub,
@@ -156,6 +163,9 @@ pub struct MixBoxParams {
     /// Moves the picture on by this many half beats, for a pattern whose kick is not on beat 1.
     #[id = "nudge"]
     pub nudge: IntParam,
+    /// Judge the buses as they are after a ceiling at full scale (the master clip) instead of as they leave.
+    #[id = "ceil"]
+    pub ceil: BoolParam,
     /// A Reference copy stops listening and keeps its box.
     #[id = "hold"]
     pub hold: BoolParam,
@@ -183,6 +193,7 @@ impl Default for MixBoxParams {
             runup: db("Drums ahead in the run-up", 8.0),
             snap: BoolParam::new("Kick on beat 1", true),
             nudge: IntParam::new("Move the picture (half beats)", 0, IntRange::Linear { min: 0, max: 7 }),
+            ceil: BoolParam::new("After the master ceiling", true),
             hold: BoolParam::new("Hold reference", false),
             clear: BoolParam::new("Clear", false),
             held: Arc::new(RwLock::new(Vec::new())),
@@ -193,6 +204,8 @@ impl Default for MixBoxParams {
 pub struct MixBox {
     params: Arc<MixBoxParams>,
     grid: Option<Grid>,
+    /// The same measurement on the signal cut at full scale.
+    grid_c: Option<Grid>,
     sample_rate: f32,
     last_clear: Option<bool>,
     was_playing: bool,
@@ -200,7 +213,7 @@ pub struct MixBox {
 
 impl Default for MixBox {
     fn default() -> Self {
-        MixBox { params: Arc::new(MixBoxParams::default()), grid: None, sample_rate: 44100.0, last_clear: None, was_playing: false }
+        MixBox { params: Arc::new(MixBoxParams::default()), grid: None, grid_c: None, sample_rate: 44100.0, last_clear: None, was_playing: false }
     }
 }
 
@@ -218,12 +231,13 @@ fn shift_of(k: usize) -> i32 {
     LAG[k].load(Ordering::Relaxed) - SNAP.load(Ordering::Relaxed)
 }
 
-fn picture(view: Show) -> Picture {
+fn picture(view: Show, ceil: bool) -> Picture {
+    let (d, g, s, o) = if ceil { (&DRUMS_C, &GROWLS_C, &SUB_C, &OTHER_C) } else { (&DRUMS, &GROWLS, &SUB, &OTHER) };
     Picture {
-        d: DRUMS.power(view, shift_of(0)),
-        g: GROWLS.power(view, shift_of(1)),
-        s: SUB.power(view, shift_of(2)),
-        o: OTHER.power(view, shift_of(3)),
+        d: d.power(view, shift_of(0)),
+        g: g.power(view, shift_of(1)),
+        s: s.power(view, shift_of(2)),
+        o: o.power(view, shift_of(3)),
         bus: BUS.power(view, shift_of(4)),
         m: MASTER.power(view, -SNAP.load(Ordering::Relaxed)),
     }
@@ -307,21 +321,25 @@ fn lost(x: f32) -> String {
 /// The lines under the box.
 fn lines(p: &MixBoxParams) -> [String; 5] {
     let view = p.view.value();
-    let pic = picture(view);
-    let (d, g) = (db_of(&pic.d), db_of(&pic.g));
+    let ceil = p.ceil.value();
+    let shown = picture(view, ceil);
+    // what is lost is counted on the buses as they leave
+    let pic = picture(view, false);
+    let (d, g) = (db_of(&shown.d), db_of(&shown.g));
     let mut rest = [0.0f32; CELLS];
     for i in 0..CELLS {
-        rest[i] = pic.s[i].max(pic.o[i]);
+        rest[i] = shown.s[i].max(shown.o[i]);
     }
     let m = marks(&d, &g, &db_of(&rest), p.margin.value(), p.runup.value());
+    let at = if ceil { "At the hits, after the ceiling" } else { "At the hits, as the buses leave" };
     let hit = if !DRUMS.seen() {
         String::from("At the hits: no copy on the drums yet (or nothing has played)")
     } else {
         match m.closest_hit {
-            None => String::from("At the hits: nothing else is playing where the drums are"),
-            Some(c) if m.hits == 0 => format!("At the hits: clear. The closest anything gets to the drums is {c:.1} dB under them"),
+            None => format!("{at}: nothing else is playing where the drums are"),
+            Some(c) if m.hits == 0 => format!("{at}: clear. The closest anything gets to the drums is {c:.1} dB under them"),
             Some(c) => format!(
-                "At the hits: {} of {} drum spots have something else within {:.0} dB (closest: {c:.1} dB under the drums)",
+                "{at}: {} of {} drum spots have something else within {:.0} dB (closest: {c:.1} dB under the drums)",
                 m.hits,
                 m.drum_cells,
                 p.margin.value()
@@ -483,14 +501,14 @@ impl View for BoxView {
                 }
             }
         } else {
-            let pic = picture(view);
+            let pic = picture(view, params.ceil.value());
             let (d, g, s, o) = (db_of(&pic.d), db_of(&pic.g), db_of(&pic.s), db_of(&pic.o));
             let mut rest = [SILENT; CELLS];
             for i in 0..CELLS {
                 rest[i] = s[i].max(o[i]);
             }
             let m = marks(&d, &g, &rest, params.margin.value(), params.runup.value());
-            let loss = master_loss(&pic);
+            let loss = master_loss(&picture(view, false));
             for row in 0..BANDS {
                 for col in 0..COLS {
                     let i = row * COLS + col;
@@ -652,6 +670,7 @@ impl Plugin for MixBox {
                     ParamButton::new(cx, Data::params, |p| &p.hold).with_label("Hold reference").width(Pixels(180.0));
                     ParamButton::new(cx, Data::params, |p| &p.clear).with_label("Clear all boxes").width(Pixels(180.0));
                     ParamButton::new(cx, Data::params, |p| &p.snap).with_label("Kick on beat 1").width(Pixels(160.0));
+                    ParamButton::new(cx, Data::params, |p| &p.ceil).with_label("After the master ceiling").width(Pixels(210.0));
                 })
                 .height(Pixels(30.0))
                 .top(Pixels(4.0))
@@ -665,6 +684,7 @@ impl Plugin for MixBox {
     fn initialize(&mut self, _layout: &AudioIOLayout, buffer_config: &BufferConfig, _context: &mut impl InitContext<Self>) -> bool {
         self.sample_rate = buffer_config.sample_rate;
         self.grid = Some(Grid::new(buffer_config.sample_rate));
+        self.grid_c = Some(Grid::new(buffer_config.sample_rate));
         // a held reference comes back with the project
         if self.params.role.value() == Role::Reference && self.params.hold.value() {
             if let Ok(held) = self.params.held.read() {
@@ -691,10 +711,14 @@ impl Plugin for MixBox {
         if let Some(g) = &mut self.grid {
             g.restart();
         }
+        if let Some(g) = &mut self.grid_c {
+            g.restart();
+        }
     }
 
     fn process(&mut self, buffer: &mut Buffer, _aux: &mut AuxiliaryBuffers, context: &mut impl ProcessContext<Self>) -> ProcessStatus {
         let Some(grid) = &mut self.grid else { return ProcessStatus::Normal };
+        let Some(grid_c) = &mut self.grid_c else { return ProcessStatus::Normal };
         let role = self.params.role.value();
 
         // a switch that changed since the last block is one press; the first block only notes where it stands
@@ -707,6 +731,10 @@ impl Plugin for MixBox {
                 OTHER.clear();
                 MASTER.clear();
                 BUS.clear();
+                DRUMS_C.clear();
+                GROWLS_C.clear();
+                SUB_C.clear();
+                OTHER_C.clear();
                 if !REFERENCE_HELD.load(Ordering::Relaxed) {
                     REFERENCE.clear();
                 }
@@ -725,6 +753,7 @@ impl Plugin for MixBox {
         let (Some(pos), Some(tempo), true) = (pos, tempo, playing) else {
             if self.was_playing {
                 grid.restart();
+                grid_c.restart();
                 self.was_playing = false;
             }
             return ProcessStatus::Normal;
@@ -744,6 +773,13 @@ impl Plugin for MixBox {
             Role::Bus => &BUS,
         };
         BAR_MS.store(((bar * 60_000.0 / tempo) as f32).to_bits(), Ordering::Relaxed);
+        let slot_c = match role {
+            Role::Drums => Some(&DRUMS_C),
+            Role::Growls => Some(&GROWLS_C),
+            Role::Sub => Some(&SUB_C),
+            Role::Other => Some(&OTHER_C),
+            _ => None,
+        };
         let main = buffer.as_slice_immutable();
         if main.is_empty() {
             return ProcessStatus::Normal;
@@ -755,9 +791,9 @@ impl Plugin for MixBox {
         let mut wrote = false;
         for i in 0..n {
             let col = step_at(pos + i as f64 * step, bar);
+            // each bar counts half, so the box settles in a few bars and still follows a change
+            let fresh = slot.seen();
             if let Some(done) = grid.push(main[0][i], main[right][i], col) {
-                // each bar counts half, so the box settles in a few bars and still follows a change
-                let fresh = slot.seen();
                 for b in 0..BANDS {
                     let k = b * FINE + done.col;
                     for (cell, new) in [(&slot.mid[k], done.mid[b]), (&slot.side[k], done.side[b])] {
@@ -767,6 +803,18 @@ impl Plugin for MixBox {
                     }
                 }
                 wrote = true;
+            }
+            if let Some(sc) = slot_c {
+                if let Some(done) = grid_c.push(main[0][i].clamp(-1.0, 1.0), main[right][i].clamp(-1.0, 1.0), col) {
+                    for b in 0..BANDS {
+                        let k = b * FINE + done.col;
+                        for (cell, new) in [(&sc.mid[k], done.mid[b]), (&sc.side[k], done.side[b])] {
+                            let old = f32::from_bits(cell.load(Ordering::Relaxed));
+                            let v = if fresh && old > 0.0 { 0.5 * old + 0.5 * new } else { new };
+                            cell.store(v.to_bits(), Ordering::Relaxed);
+                        }
+                    }
+                }
             }
             if i == n - 1 {
                 PLAYHEAD.store(col as u32, Ordering::Relaxed);

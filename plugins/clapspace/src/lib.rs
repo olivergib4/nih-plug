@@ -21,7 +21,7 @@ pub enum Job {
 
 #[derive(Params)]
 pub struct ClapSpaceParams {
-    #[persist = "editor-state"]
+    #[persist = "editor-state-2"]
     editor_state: Arc<ViziaState>,
     #[id = "on"]
     pub on: BoolParam,
@@ -82,7 +82,7 @@ fn ms(name: &str, default: f32, min: f32, max: f32) -> FloatParam {
 impl Default for ClapSpaceParams {
     fn default() -> Self {
         ClapSpaceParams {
-            editor_state: ViziaState::new(|| (380, 880)),
+            editor_state: ViziaState::new(|| (760, 680)),
             on: BoolParam::new("On", true),
             job: EnumParam::new("Job", Job::Growls),
             easy: BoolParam::new("Easy", false),
@@ -238,6 +238,7 @@ impl Plugin for ClapSpace {
             assets::register_noto_sans_light(cx);
             assets::register_noto_sans_thin(cx);
             Data { params: params.clone(), status: status.clone() }.build(cx);
+            HStack::new(cx, |cx| {
             VStack::new(cx, |cx| {
                 Label::new(cx, "Clap Space")
                     .font_family(vec![FamilyOwned::Name(String::from(assets::NOTO_SANS))])
@@ -262,12 +263,15 @@ impl Plugin for ClapSpace {
                 row(cx, "then softer by", |p| &p.soft2);
                 row(cx, "until", |p| &p.soft2_to);
                 row(cx, "Above", |p| &p.split);
-                Label::new(cx, "Sub (when Job is Sub)").height(Pixels(26.0)).top(Pixels(8.0));
+            })
+            .width(Pixels(360.0));
+            VStack::new(cx, |cx| {
+                Label::new(cx, "Sub (when Job is Sub)").height(Pixels(26.0)).top(Pixels(78.0));
                 row(cx, "Down until", |p| &p.sub_hold);
                 row(cx, "Full at", |p| &p.sub_back);
-                Label::new(cx, "DIP BEFORE THE HIT (growls; key = the drums bus)").height(Pixels(26.0)).top(Pixels(8.0));
+                Label::new(cx, "DIP BEFORE THE HIT (growls; key = drums bus)").height(Pixels(26.0)).top(Pixels(8.0));
                 row(cx, "Dip before the hit", |p| &p.pre);
-                row(cx, "Stay under the hit by", |p| &p.pre_margin);
+                row(cx, "Under the hit by", |p| &p.pre_margin);
                 row(cx, "Dip at most", |p| &p.pre_cap);
                 Label::new(
                     cx,
@@ -282,6 +286,8 @@ impl Plugin for ClapSpace {
                 )
                 .height(Pixels(30.0))
                 .top(Pixels(8.0));
+            })
+            .width(Pixels(360.0));
             })
             .child_left(Pixels(20.0))
             .child_top(Pixels(10.0));

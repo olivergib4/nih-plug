@@ -1,0 +1,15 @@
+[package]
+name = "mixbox"
+version = "1.0.0"
+edition = "2021"
+authors = ["OGII"]
+license = "GPL-3.0-or-later"
+description = "Shows one bar of the mix as a box: who fills which part of it, and where the growl and the sub get in the drums' way"
+homepage = "https://github.com/olivergib4/nih-plug/tree/master/plugins/mixbox"
+
+[lib]
+crate-type = ["lib", "cdylib"]
+
+[dependencies]
+nih_plug = { path = "../../", features = ["assert_process_allocs"] }
+nih_plug_vizia = { path = "../../nih_plug_vizia" }

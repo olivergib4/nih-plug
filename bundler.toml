@@ -45,3 +45,6 @@ name = "Budget"
 
 [levelmatch]
 name = "Level Match"
+
+[mixbox]
+name = "Mix Box"

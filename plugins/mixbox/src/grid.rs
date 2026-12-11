@@ -6,6 +6,11 @@
 pub const BANDS: usize = 8;
 pub const COLS: usize = 48;
 pub const CELLS: usize = BANDS * COLS;
+/// Every column is measured in this many finer steps, so a bus that arrives late can be moved back into
+/// place by a few milliseconds instead of by a whole column.
+pub const SUBS: usize = 8;
+pub const FINE: usize = COLS * SUBS;
+pub const FCELLS: usize = BANDS * FINE;
 /// The row edges in Hz, lowest first.
 pub const EDGES: [f32; BANDS + 1] = [27.0, 60.0, 120.0, 250.0, 600.0, 1200.0, 2500.0, 5000.0, 16000.0];
 pub const ROW_NAMES: [&str; BANDS] = ["Sub", "60-120", "120-250", "250-600", "600-1.2k", "1.2-2.5k", "2.5-5k", "5-16k"];
@@ -24,10 +29,10 @@ struct Biquad {
 }
 
 impl Biquad {
-    fn pass(sr: f32, hz: f32, high: bool) -> Biquad {
+    fn pass(sr: f32, hz: f32, high: bool, q: f32) -> Biquad {
         let w = 2.0 * std::f32::consts::PI * (hz / sr).min(0.49);
         let (s, c) = w.sin_cos();
-        let alpha = s / (2.0 * std::f32::consts::FRAC_1_SQRT_2);
+        let alpha = s / (2.0 * q);
         let a0 = 1.0 + alpha;
         let (b0, b1, b2) = if high { ((1.0 + c) / 2.0, -(1.0 + c), (1.0 + c) / 2.0) } else { ((1.0 - c) / 2.0, 1.0 - c, (1.0 - c) / 2.0) };
         Biquad { b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: -2.0 * c / a0, a2: (1.0 - alpha) / a0, z1: 0.0, z2: 0.0 }
@@ -41,7 +46,7 @@ impl Biquad {
     }
 }
 
-/// One finished column: its place in the bar and the mean power of each row, centre and sides.
+/// One finished step: its place in the bar (0..FINE) and the mean power of each row, centre and sides.
 #[derive(Clone, Copy, Debug)]
 pub struct Column {
     pub col: usize,
@@ -51,10 +56,11 @@ pub struct Column {
 
 /// Splits a stereo signal into the rows and adds up each row's power, centre and sides, per column.
 pub struct Grid {
-    hp_m: [Biquad; BANDS],
-    lp_m: [Biquad; BANDS],
-    hp_s: [Biquad; BANDS],
-    lp_s: [Biquad; BANDS],
+    // each edge is two filters in a row (24 dB per octave), so a row holds little of its neighbours
+    hp_m: [[Biquad; 2]; BANDS],
+    lp_m: [[Biquad; 2]; BANDS],
+    hp_s: [[Biquad; 2]; BANDS],
+    lp_s: [[Biquad; 2]; BANDS],
     acc_m: [f32; BANDS],
     acc_s: [f32; BANDS],
     n: u32,
@@ -63,11 +69,14 @@ pub struct Grid {
 
 impl Grid {
     pub fn new(sr: f32) -> Grid {
-        let mut hp = [Biquad::default(); BANDS];
-        let mut lp = [Biquad::default(); BANDS];
+        let mut hp = [[Biquad::default(); 2]; BANDS];
+        let mut lp = [[Biquad::default(); 2]; BANDS];
         for b in 0..BANDS {
-            hp[b] = Biquad::pass(sr, EDGES[b], true);
-            lp[b] = Biquad::pass(sr, EDGES[b + 1], false);
+            // the two halves of a 4th-order Butterworth: flat inside the row, 3 dB down at its edges
+            for (k, q) in [0.541_196_1, 1.306_563].into_iter().enumerate() {
+                hp[b][k] = Biquad::pass(sr, EDGES[b], true, q);
+                lp[b][k] = Biquad::pass(sr, EDGES[b + 1], false, q);
+            }
         }
         Grid { hp_m: hp, lp_m: lp, hp_s: hp, lp_s: lp, acc_m: [0.0; BANDS], acc_s: [0.0; BANDS], n: 0, col: None }
     }
@@ -102,8 +111,16 @@ impl Grid {
         }
         let (m, s) = (0.5 * (l + r), 0.5 * (l - r));
         for b in 0..BANDS {
-            let ym = self.lp_m[b].run(self.hp_m[b].run(m));
-            let ys = self.lp_s[b].run(self.hp_s[b].run(s));
+            let mut ym = m;
+            let mut ys = s;
+            for k in 0..2 {
+                ym = self.hp_m[b][k].run(ym);
+                ys = self.hp_s[b][k].run(ys);
+            }
+            for k in 0..2 {
+                ym = self.lp_m[b][k].run(ym);
+                ys = self.lp_s[b][k].run(ys);
+            }
             self.acc_m[b] += ym * ym;
             self.acc_s[b] += ys * ys;
         }
@@ -112,10 +129,132 @@ impl Grid {
     }
 }
 
-/// Which column of the bar a position in quarter notes falls in.
-pub fn column_at(pos_beats: f64, beats_per_bar: f64) -> usize {
+/// Which fine step of the bar a position in quarter notes falls in.
+pub fn step_at(pos_beats: f64, beats_per_bar: f64) -> usize {
     let bar = (pos_beats / beats_per_bar.max(0.25)).rem_euclid(1.0);
-    ((bar * COLS as f64) as usize).min(COLS - 1)
+    ((bar * FINE as f64) as usize).min(FINE - 1)
+}
+
+/// The fine steps (row * FINE + step) gathered into the columns of the box, after moving everything
+/// `shift` steps later in the bar (negative: earlier).
+pub fn coarse(fine: &[f32], shift: i32) -> [f32; CELLS] {
+    let mut out = [0.0; CELLS];
+    if fine.len() != FCELLS {
+        return out;
+    }
+    for row in 0..BANDS {
+        for c in 0..COLS {
+            let mut sum = 0.0;
+            for k in 0..SUBS {
+                let from = ((c * SUBS + k) as i32 - shift).rem_euclid(FINE as i32) as usize;
+                sum += fine[row * FINE + from];
+            }
+            out[row * COLS + c] = sum / SUBS as f32;
+        }
+    }
+    out
+}
+
+/// How many fine steps later each bus shows up in the master than in its own copy.
+///
+/// A host hands every plugin the same song position, but the sound a plugin gets is late by whatever sits
+/// before it, and by a different amount on every track. The master is the buses added up, each with its own
+/// delay, so the delays are the ones that make the buses add up to the master best. One bus at a time is
+/// tried at every delay while the others stay put, twice round.
+pub fn lags(parts: &[&[f32]], master: &[f32], max_lag: usize) -> Vec<usize> {
+    let mut lag = vec![0usize; parts.len()];
+    if master.len() != FCELLS || parts.iter().any(|p| p.len() != FCELLS) {
+        return lag;
+    }
+    let total: f32 = parts.iter().map(|p| p.iter().sum::<f32>()).sum();
+    let mtotal: f32 = master.iter().sum();
+    if total <= 1e-9 || mtotal <= 1e-9 {
+        return lag;
+    }
+    // the master may be quieter or louder overall than what went in: only the shape is compared
+    let scale = mtotal / total;
+    let target: Vec<f32> = master.iter().map(|p| p.sqrt()).collect();
+    let live: Vec<bool> = parts.iter().map(|p| p.iter().sum::<f32>() > total * 1e-4).collect();
+    let mut others = vec![0.0f32; FCELLS];
+    for _round in 0..2 {
+        for k in 0..parts.len() {
+            if !live[k] {
+                continue;
+            }
+            others.iter_mut().for_each(|v| *v = 0.0);
+            for (j, p) in parts.iter().enumerate() {
+                if j == k || !live[j] {
+                    continue;
+                }
+                for row in 0..BANDS {
+                    for t in 0..FINE {
+                        others[row * FINE + (t + lag[j]) % FINE] += p[row * FINE + t];
+                    }
+                }
+            }
+            let mut best = (f32::MAX, 0usize);
+            for l in 0..=max_lag.min(FINE - 1) {
+                let mut err = 0.0f32;
+                for row in 0..BANDS {
+                    let (o, p, m) = (&others[row * FINE..(row + 1) * FINE], &parts[k][row * FINE..(row + 1) * FINE], &target[row * FINE..(row + 1) * FINE]);
+                    for t in 0..FINE {
+                        let at = (t + l) % FINE;
+                        let d = m[at] - (scale * (o[at] + p[t])).sqrt();
+                        err += d * d;
+                    }
+                }
+                // a later delay has to be clearly better to win, so a bus that fits anywhere stays put
+                if err < best.0 * 0.995 {
+                    best = (err, l);
+                }
+            }
+            lag[k] = best.1;
+        }
+    }
+    lag
+}
+
+/// How many fine steps after an eighth-note line the hardest drum hit of the bar starts (negative: before).
+/// The drums of a 4/4 pattern sit on those lines, so this is how late the whole picture is drawn.
+pub fn beat_offset(drums: &[f32]) -> i32 {
+    if drums.len() != FCELLS {
+        return 0;
+    }
+    let mut env = [0.0f32; FINE];
+    for row in 0..BANDS {
+        for t in 0..FINE {
+            env[t] += drums[row * FINE + t];
+        }
+    }
+    let top = env.iter().cloned().fold(0.0, f32::max);
+    if top <= 1e-9 {
+        return 0;
+    }
+    // the steepest rise of the bar, then back to where that hit first leaves the floor
+    let mut best = (0.0f32, 0usize);
+    for t in 0..FINE {
+        let rise = env[t].sqrt() - env[(t + FINE - 1) % FINE].sqrt();
+        if rise > best.0 {
+            best = (rise, t);
+        }
+    }
+    let mut t = best.1;
+    for _ in 0..6 {
+        let prev = (t + FINE - 1) % FINE;
+        if env[prev] > 0.05 * env[best.1] && env[prev] < env[t] {
+            t = prev;
+        } else {
+            break;
+        }
+    }
+    let eighth = (FINE / 8) as i32;
+    let off = t as i32 % eighth;
+    // a hit just ahead of a line is an early hit, not a very late one
+    if off >= eighth * 3 / 4 {
+        off - eighth
+    } else {
+        off
+    }
 }
 
 pub fn to_db(power: f32) -> f32 {
@@ -249,12 +388,101 @@ mod tests {
     }
 
     #[test]
-    fn columns_follow_the_bar() {
-        assert_eq!(column_at(0.0, 4.0), 0);
-        assert_eq!(column_at(2.0, 4.0), COLS / 2);
-        assert_eq!(column_at(3.999, 4.0), COLS - 1);
-        assert_eq!(column_at(6.0, 4.0), COLS / 2);
-        assert_eq!(column_at(-2.0, 4.0), COLS / 2);
+    fn steps_follow_the_bar() {
+        assert_eq!(step_at(0.0, 4.0), 0);
+        assert_eq!(step_at(2.0, 4.0), FINE / 2);
+        assert_eq!(step_at(3.999, 4.0), FINE - 1);
+        assert_eq!(step_at(6.0, 4.0), FINE / 2);
+        assert_eq!(step_at(-2.0, 4.0), FINE / 2);
+    }
+
+    #[test]
+    fn a_row_holds_little_of_the_row_two_below() {
+        // 150 Hz must read at least 30 dB down in the Sub row (27-60 Hz)
+        let mut g = Grid::new(44100.0);
+        let x = tone(150.0, 0.5, 44100);
+        let mut last = None;
+        for (i, v) in x.iter().enumerate() {
+            if let Some(c) = g.push(*v, *v, i / 11025) {
+                last = Some(c);
+            }
+        }
+        let c = last.unwrap();
+        assert!(to_db(c.mid[2]) - to_db(c.mid[0]) > 28.0, "{:.1} vs {:.1}", to_db(c.mid[2]), to_db(c.mid[0]));
+    }
+
+    #[test]
+    fn fine_steps_gather_into_columns_and_move() {
+        let mut f = vec![0.0f32; FCELLS];
+        for k in 0..SUBS {
+            f[3 * FINE + 24 * SUBS + k] = 1.0;
+        }
+        let c = coarse(&f, 0);
+        assert!((c[3 * COLS + 24] - 1.0).abs() < 1e-6 && c[3 * COLS + 25] == 0.0);
+        let c = coarse(&f, SUBS as i32);
+        assert!((c[3 * COLS + 25] - 1.0).abs() < 1e-6 && c[3 * COLS + 24] == 0.0);
+        let c = coarse(&f, -(SUBS as i32) / 2);
+        assert!((c[3 * COLS + 24] - 0.5).abs() < 1e-6 && (c[3 * COLS + 23] - 0.5).abs() < 1e-6);
+    }
+
+    fn noise(seed: &mut u32) -> f32 {
+        *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (*seed >> 8) as f32 / (1u32 << 24) as f32
+    }
+
+    #[test]
+    fn the_delay_of_every_bus_is_found_from_the_master() {
+        let mut seed = 7u32;
+        // drums: a kick on 1 and a clap on 3; growl: a chopped pattern in the mids; sub: held, ducked at the hits
+        let mut d = vec![0.0f32; FCELLS];
+        let mut g = vec![0.0f32; FCELLS];
+        let mut s = vec![0.0f32; FCELLS];
+        for t in 0..FINE {
+            for (start, rows) in [(0usize, 0..4usize), (FINE / 2, 3..8usize)] {
+                if t >= start && t < start + 30 {
+                    let fall = (-((t - start) as f32) / 8.0).exp();
+                    for row in rows {
+                        d[row * FINE + t] = fall;
+                    }
+                }
+            }
+            let chop = if (t / 11) % 3 == 0 { 0.02 } else { 0.25 };
+            for row in 2..7 {
+                g[row * FINE + t] = chop * (0.6 + 0.4 * noise(&mut seed));
+            }
+            let duck = if t % (FINE / 2) < 40 { 0.01 } else { 0.3 };
+            s[t] = duck;
+            s[FINE + t] = 0.3 * duck;
+        }
+        let want = [21usize, 5, 0];
+        let mut m = vec![0.0f32; FCELLS];
+        for (p, l) in [(&d, want[0]), (&g, want[1]), (&s, want[2])] {
+            for row in 0..BANDS {
+                for t in 0..FINE {
+                    m[row * FINE + (t + l) % FINE] += 0.6 * p[row * FINE + t];
+                }
+            }
+        }
+        assert_eq!(lags(&[&d, &g, &s], &m, 96), want.to_vec());
+        // a bus that never played stays where it is
+        let empty = vec![0.0f32; FCELLS];
+        assert_eq!(lags(&[&d, &g, &s, &empty], &m, 96)[3], 0);
+    }
+
+    #[test]
+    fn the_picture_is_late_by_where_the_kick_lands_after_its_line() {
+        let mut d = vec![0.0f32; FCELLS];
+        for t in 0..30 {
+            for row in 0..4 {
+                d[row * FINE + 17 + t] = (-(t as f32) / 8.0).exp();
+            }
+        }
+        assert_eq!(beat_offset(&d), 17);
+        let mut early = vec![0.0f32; FCELLS];
+        for t in 0..30 {
+            early[2 * FINE + FINE / 2 - 6 + t] = (-(t as f32) / 8.0).exp();
+        }
+        assert_eq!(beat_offset(&early), -6);
     }
 
     fn flat(v: f32) -> [f32; CELLS] {

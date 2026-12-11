@@ -10,21 +10,21 @@
 //! The copies only listen: the sound passes through untouched.
 pub mod grid;
 
-use grid::{column_at, marks, to_db, Grid, BANDS, CELLS, COLS, ROW_NAMES, SILENT};
+use grid::{beat_offset, coarse, lags, marks, step_at, to_db, Grid, BANDS, CELLS, COLS, FCELLS, FINE, ROW_NAMES, SILENT, SUBS};
 use nih_plug::prelude::*;
 use nih_plug_vizia::vizia::prelude::*;
 use nih_plug_vizia::vizia::vg;
 use nih_plug_vizia::widgets::*;
 use nih_plug_vizia::{assets, create_vizia_editor, ViziaState, ViziaTheming};
 use std::num::NonZeroU32;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-/// What one copy heard: the mean power of every cell, centre and sides, as `f32` bits.
+/// What one copy heard: the mean power of every fine step of the bar, centre and sides, as `f32` bits.
 struct Slot {
-    mid: [AtomicU32; CELLS],
-    side: [AtomicU32; CELLS],
+    mid: [AtomicU32; FCELLS],
+    side: [AtomicU32; FCELLS],
     /// When this slot was last written, in ms since the first copy started. 0 = never.
     stamp: AtomicU64,
 }
@@ -34,10 +34,10 @@ const EMPTY: AtomicU32 = AtomicU32::new(0);
 
 impl Slot {
     const fn new() -> Slot {
-        Slot { mid: [EMPTY; CELLS], side: [EMPTY; CELLS], stamp: AtomicU64::new(0) }
+        Slot { mid: [EMPTY; FCELLS], side: [EMPTY; FCELLS], stamp: AtomicU64::new(0) }
     }
     fn clear(&self) {
-        for i in 0..CELLS {
+        for i in 0..FCELLS {
             self.mid[i].store(0, Ordering::Relaxed);
             self.side[i].store(0, Ordering::Relaxed);
         }
@@ -46,10 +46,10 @@ impl Slot {
     fn seen(&self) -> bool {
         self.stamp.load(Ordering::Relaxed) != 0
     }
-    /// The power of every cell for one view.
-    fn power(&self, view: Show) -> [f32; CELLS] {
-        let mut out = [0.0; CELLS];
-        for i in 0..CELLS {
+    /// The power of every fine step for one view, as the copy heard it (not yet lined up).
+    fn fine(&self, view: Show) -> Vec<f32> {
+        let mut out = vec![0.0; FCELLS];
+        for i in 0..FCELLS {
             let m = f32::from_bits(self.mid[i].load(Ordering::Relaxed));
             let s = f32::from_bits(self.side[i].load(Ordering::Relaxed));
             out[i] = match view {
@@ -60,15 +60,18 @@ impl Slot {
         }
         out
     }
-    /// The cells in dB for one view.
-    fn read(&self, view: Show) -> [f32; CELLS] {
-        let p = self.power(view);
-        let mut out = [SILENT; CELLS];
-        for i in 0..CELLS {
-            out[i] = to_db(p[i]);
-        }
-        out
+    /// The power of every cell of the box for one view, moved `shift` fine steps later.
+    fn power(&self, view: Show, shift: i32) -> [f32; CELLS] {
+        coarse(&self.fine(view), shift)
     }
+}
+
+fn db_of(p: &[f32; CELLS]) -> [f32; CELLS] {
+    let mut out = [SILENT; CELLS];
+    for i in 0..CELLS {
+        out[i] = to_db(p[i]);
+    }
+    out
 }
 
 /// Shared by every copy of the plugin in the project (they all live in the same process).
@@ -80,6 +83,17 @@ static OTHER: Slot = Slot::new();
 /// The whole mix after the last device on the master, to see what the master takes away.
 static MASTER: Slot = Slot::new();
 static REFERENCE: Slot = Slot::new();
+/// The growl + sub bus after its own devices: only used to say where level is lost.
+static BUS: Slot = Slot::new();
+/// How many fine steps later each bus shows up in the master than in its own copy: drums, growls, sub,
+/// other, growl + sub bus. Worked out by the window from what the copies heard.
+static LAG: [AtomicI32; 5] = [AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0)];
+/// How many fine steps the whole picture is moved back so the drums sit on the beat lines.
+static SNAP: AtomicI32 = AtomicI32::new(0);
+/// The length of one bar in ms, as `f32` bits, for saying delays in ms.
+static BAR_MS: AtomicU32 = AtomicU32::new(0);
+/// The longest delay looked for, in fine steps (a quarter of a bar: about 430 ms at 140 bpm).
+const MAX_LAG: usize = FINE / 4;
 /// The column being played, for the line that runs across the box.
 static PLAYHEAD: AtomicU32 = AtomicU32::new(0);
 static PLAYING_AT: AtomicU64 = AtomicU64::new(0);
@@ -107,6 +121,9 @@ pub enum Role {
     /// A reference track: drawn as a second box, in one colour.
     #[name = "Reference"]
     Reference,
+    /// Last on the bus the growls and the sub run into: splits the lost level into bus and master.
+    #[name = "Growl + sub bus"]
+    Bus,
 }
 
 #[derive(Enum, Debug, PartialEq, Eq, Clone, Copy)]
@@ -133,6 +150,9 @@ pub struct MixBoxParams {
     /// In the run-up to a drum, the growl has to be this far under that drum.
     #[id = "runup"]
     pub runup: FloatParam,
+    /// Moves the picture so the hardest drum hit sits on a beat line (the copies hear the song late).
+    #[id = "snap"]
+    pub snap: BoolParam,
     /// A Reference copy stops listening and keeps its box.
     #[id = "hold"]
     pub hold: BoolParam,
@@ -153,11 +173,12 @@ impl Default for MixBoxParams {
                 .with_value_to_string(formatters::v2s_f32_rounded(1))
         };
         MixBoxParams {
-            editor_state: ViziaState::new(|| (900, 790)),
+            editor_state: ViziaState::new(|| (900, 840)),
             role: EnumParam::new("This is", Role::Drums),
             view: EnumParam::new("Show", Show::Whole),
             margin: db("Drums ahead at the hit", 10.0),
             runup: db("Drums ahead in the run-up", 8.0),
+            snap: BoolParam::new("Line up with the beat", true),
             hold: BoolParam::new("Hold reference", false),
             clear: BoolParam::new("Clear", false),
             held: Arc::new(RwLock::new(Vec::new())),
@@ -179,38 +200,115 @@ impl Default for MixBox {
     }
 }
 
-/// The sub and the other buses together, in dB: what the drums compete with besides the growl.
-fn rest_db(view: Show) -> [f32; CELLS] {
-    let (s, o) = (SUB.read(view), OTHER.read(view));
-    let mut out = [SILENT; CELLS];
-    for i in 0..CELLS {
-        out[i] = s[i].max(o[i]);
+/// Everything the window draws and counts, lined up in time: the power of every cell per bus.
+struct Picture {
+    d: [f32; CELLS],
+    g: [f32; CELLS],
+    s: [f32; CELLS],
+    o: [f32; CELLS],
+    bus: [f32; CELLS],
+    m: [f32; CELLS],
+}
+
+fn shift_of(k: usize) -> i32 {
+    LAG[k].load(Ordering::Relaxed) - SNAP.load(Ordering::Relaxed)
+}
+
+fn picture(view: Show) -> Picture {
+    Picture {
+        d: DRUMS.power(view, shift_of(0)),
+        g: GROWLS.power(view, shift_of(1)),
+        s: SUB.power(view, shift_of(2)),
+        o: OTHER.power(view, shift_of(3)),
+        bus: BUS.power(view, shift_of(4)),
+        m: MASTER.power(view, -SNAP.load(Ordering::Relaxed)),
     }
-    out
+}
+
+/// Works out how late every bus is against the master and how late the whole picture is against the beat.
+/// Done by the window a couple of times a second, never while audio runs.
+fn line_up(snap: bool) {
+    let (d, g, s, o) = (DRUMS.fine(Show::Whole), GROWLS.fine(Show::Whole), SUB.fine(Show::Whole), OTHER.fine(Show::Whole));
+    let mut lag = [0usize; 5];
+    if MASTER.seen() {
+        let m = MASTER.fine(Show::Whole);
+        let l = lags(&[&d[..], &g[..], &s[..], &o[..]], &m, MAX_LAG);
+        lag[..4].copy_from_slice(&l[..4]);
+        if BUS.seen() {
+            // the master is the drums, the bus and the rest: the bus takes the place of the growls and the sub
+            let bus = BUS.fine(Show::Whole);
+            lag[4] = lags(&[&d[..], &bus[..], &o[..]], &m, MAX_LAG)[1];
+        }
+    }
+    for k in 0..5 {
+        LAG[k].store(lag[k] as i32, Ordering::Relaxed);
+    }
+    let mut moved = vec![0.0f32; FCELLS];
+    for row in 0..BANDS {
+        for t in 0..FINE {
+            moved[row * FINE + (t + lag[0]) % FINE] = d[row * FINE + t];
+        }
+    }
+    SNAP.store(if snap && DRUMS.seen() { beat_offset(&moved) } else { 0 }, Ordering::Relaxed);
 }
 
 /// How much quieter each cell leaves the master than the copies on the buses sent it in, in dB.
 /// Only where the buses are loud enough to judge, and only once a Master copy has been heard.
-fn master_loss(view: Show) -> Option<[f32; CELLS]> {
+fn master_loss(p: &Picture) -> Option<[f32; CELLS]> {
     if !MASTER.seen() {
         return None;
     }
-    let (d, g, s, o, m) = (DRUMS.power(view), GROWLS.power(view), SUB.power(view), OTHER.power(view), MASTER.power(view));
     let mut out = [0.0; CELLS];
     for i in 0..CELLS {
-        let sent = d[i] + g[i] + s[i] + o[i];
-        if sent > 1e-5 && m[i] > 1e-9 {
-            out[i] = to_db(sent) - to_db(m[i]);
+        let sent = p.d[i] + p.g[i] + p.s[i] + p.o[i];
+        if sent > 1e-4 && p.m[i] > 1e-9 {
+            out[i] = to_db(sent) - to_db(p.m[i]);
         }
     }
     Some(out)
 }
 
+/// What one stage takes away: overall, and the row that gives up the most (rows that carry next to nothing
+/// are left out). Negative = it comes out louder.
+fn stage(sent: &[f32; CELLS], out: &[f32; CELLS]) -> Option<(f32, usize, f32)> {
+    let (st, ot): (f32, f32) = (sent.iter().sum(), out.iter().sum());
+    if st <= 1e-9 || ot <= 1e-9 {
+        return None;
+    }
+    let mut worst = (0usize, f32::MIN);
+    for row in 0..BANDS {
+        let sr: f32 = sent[row * COLS..(row + 1) * COLS].iter().sum();
+        let or: f32 = out[row * COLS..(row + 1) * COLS].iter().sum();
+        if sr > 0.01 * st && or > 1e-9 {
+            let l = to_db(sr) - to_db(or);
+            if l > worst.1 {
+                worst = (row, l);
+            }
+        }
+    }
+    Some((to_db(st) - to_db(ot), worst.0, worst.1.max(-99.0)))
+}
+
+fn lost(x: f32) -> String {
+    if x >= 0.05 {
+        format!("{x:.1} dB lost")
+    } else if x <= -0.05 {
+        format!("{:.1} dB gained", -x)
+    } else {
+        String::from("nothing lost")
+    }
+}
+
 /// The lines under the box.
-fn lines(p: &MixBoxParams) -> [String; 4] {
+fn lines(p: &MixBoxParams) -> [String; 5] {
     let view = p.view.value();
-    let (d, g, s) = (DRUMS.read(view), GROWLS.read(view), rest_db(view));
-    let m = marks(&d, &g, &s, p.margin.value(), p.runup.value());
+    let pic = picture(view);
+    let (d, g) = (db_of(&pic.d), db_of(&pic.g));
+    let mut rest = [0.0f32; CELLS];
+    for i in 0..CELLS {
+        rest[i] = pic.s[i].max(pic.o[i]);
+    }
+    let m = marks(&d, &g, &db_of(&rest), p.margin.value(), p.runup.value());
     let hit = if !DRUMS.seen() {
         String::from("At the hits: no copy on the drums yet (or nothing has played)")
     } else {
@@ -243,42 +341,50 @@ fn lines(p: &MixBoxParams) -> [String; 4] {
         "none"
     };
     let seen = format!(
-        "Copies heard: drums {}, growls {}, sub {}, other {}, master {}, reference {reference}",
+        "Copies heard: drums {}, growls {}, sub {}, other {}, bus {}, master {}, reference {reference}",
         yes(DRUMS.seen()),
         yes(GROWLS.seen()),
         yes(SUB.seen()),
         yes(OTHER.seen()),
+        yes(BUS.seen()),
         yes(MASTER.seen())
     );
-    let lost = match master_loss(view) {
-        None => String::from("Lost at the master: put a copy set to Master last on the master to see it"),
-        Some(loss) => {
-            // overall, and the row that gives up the most
-            let (dp, gp, sp, op, mp) = (DRUMS.power(view), GROWLS.power(view), SUB.power(view), OTHER.power(view), MASTER.power(view));
-            let sent: f32 = (0..CELLS).map(|i| dp[i] + gp[i] + sp[i] + op[i]).sum();
-            let out: f32 = mp.iter().sum();
-            let mut worst = (0, 0.0f32);
-            for row in 0..BANDS {
-                let cells = &loss[row * COLS..(row + 1) * COLS];
-                let used = cells.iter().filter(|v| **v != 0.0).count().max(1);
-                let mean = cells.iter().sum::<f32>() / used as f32;
-                if mean > worst.1 {
-                    worst = (row, mean);
-                }
-            }
-            if sent > 1e-9 && out > 1e-9 {
-                format!(
-                    "Lost at the master: {:.1} dB overall. Most in the {} row ({:.1} dB). White corners mark spots that lose 2 dB or more",
-                    to_db(sent) - to_db(out),
-                    ROW_NAMES[worst.0],
-                    worst.1
-                )
-            } else {
-                String::from("Lost at the master: waiting for the song to play")
-            }
-        }
+    let part = |name: &str, r: Option<(f32, usize, f32)>| match r {
+        Some((all, row, worst)) if worst > 0.5 => format!("{name}: {} (most in {}: {worst:.1} dB)", lost(all), ROW_NAMES[row]),
+        Some((all, _, _)) => format!("{name}: {}", lost(all)),
+        None => format!("{name}: waiting for the song to play"),
     };
-    [hit, run, lost, seen]
+    let lost_line = if !MASTER.seen() {
+        String::from("Level lost: put a copy set to Master last on the master to see it")
+    } else if BUS.seen() {
+        let mut into_bus = [0.0f32; CELLS];
+        let mut into_master = [0.0f32; CELLS];
+        for i in 0..CELLS {
+            into_bus[i] = pic.g[i] + pic.s[i];
+            into_master[i] = pic.d[i] + pic.bus[i] + pic.o[i];
+        }
+        format!("Level lost. {}. {}", part("On the growl + sub bus", stage(&into_bus, &pic.bus)), part("At the master", stage(&into_master, &pic.m)))
+    } else {
+        let mut sent = [0.0f32; CELLS];
+        for i in 0..CELLS {
+            sent[i] = pic.d[i] + pic.g[i] + pic.s[i] + pic.o[i];
+        }
+        format!("Level lost. {} (faders and bus devices after a copy count too)", part("Between the copies and the master", stage(&sent, &pic.m)))
+    };
+    let step_ms = f32::from_bits(BAR_MS.load(Ordering::Relaxed)) / FINE as f32;
+    let ms = |k: usize| (LAG[k].load(Ordering::Relaxed) as f32 * step_ms).round();
+    let snap = (SNAP.load(Ordering::Relaxed) as f32 * step_ms).round();
+    let timing = if !MASTER.seen() {
+        String::from("Timing: not lined up. Every track hears the song late by a different amount; the Master copy is what lines them up")
+    } else {
+        format!(
+            "Timing: lined up from the master. Ahead of it: drums {:.0} ms, growls {:.0} ms, sub {:.0} ms. Picture moved {snap:.0} ms onto the beat",
+            ms(0),
+            ms(1),
+            ms(2)
+        )
+    };
+    [hit, run, lost_line, timing, seen]
 }
 
 #[derive(Lens)]
@@ -297,6 +403,9 @@ impl Model for Data {
         event.map(|e, _| match e {
             Msg::Tick => {
                 self.tick = self.tick.wrapping_add(1);
+                if self.tick % 10 == 0 {
+                    line_up(self.params.snap.value());
+                }
                 if self.tick % 6 == 0 {
                     let l = lines(&self.params).to_vec();
                     if l != self.lines {
@@ -358,7 +467,7 @@ impl View for BoxView {
         let cell = |row: usize, col: usize| (b.x + col as f32 * cw, b.y + (BANDS - 1 - row) as f32 * ch);
 
         if self.reference {
-            let r = REFERENCE.read(view);
+            let r = db_of(&REFERENCE.power(view, 0));
             for row in 0..BANDS {
                 for col in 0..COLS {
                     let a = strength(r[row * COLS + col]);
@@ -369,9 +478,14 @@ impl View for BoxView {
                 }
             }
         } else {
-            let (d, g, s, o) = (DRUMS.read(view), GROWLS.read(view), SUB.read(view), OTHER.read(view));
-            let m = marks(&d, &g, &rest_db(view), params.margin.value(), params.runup.value());
-            let loss = master_loss(view);
+            let pic = picture(view);
+            let (d, g, s, o) = (db_of(&pic.d), db_of(&pic.g), db_of(&pic.s), db_of(&pic.o));
+            let mut rest = [SILENT; CELLS];
+            for i in 0..CELLS {
+                rest[i] = s[i].max(o[i]);
+            }
+            let m = marks(&d, &g, &rest, params.margin.value(), params.runup.value());
+            let loss = master_loss(&pic);
             for row in 0..BANDS {
                 for col in 0..COLS {
                     let i = row * COLS + col;
@@ -396,7 +510,7 @@ impl View for BoxView {
                         frame(canvas, x + 0.5, y + 0.5, cw - 1.0, ch - 1.0, 2.0, vg::Color::rgbaf(0.98, 0.78, 0.20, 1.0));
                     }
                     // the master gives back less here than the buses sent in
-                    if loss.as_ref().map_or(false, |l| l[i] >= 2.0) {
+                    if loss.as_ref().map_or(false, |l| l[i] >= 3.0) {
                         fill(canvas, x + cw - 6.5, y + 1.5, 5.0, 5.0, vg::Color::rgbaf(1.0, 1.0, 1.0, 0.95));
                     }
                 }
@@ -409,7 +523,8 @@ impl View for BoxView {
             fill(canvas, x - 0.5, b.y, 1.0, b.h, vg::Color::rgbaf(1.0, 1.0, 1.0, 0.18));
         }
         if !self.reference && clock_ms().saturating_sub(PLAYING_AT.load(Ordering::Relaxed)) < 300 {
-            let x = b.x + PLAYHEAD.load(Ordering::Relaxed) as f32 * cw;
+            let step = (PLAYHEAD.load(Ordering::Relaxed) as i32 - SNAP.load(Ordering::Relaxed)).rem_euclid(FINE as i32);
+            let x = b.x + step as f32 / SUBS as f32 * cw;
             fill(canvas, x, b.y, 1.5, b.h, vg::Color::rgbaf(1.0, 1.0, 1.0, 0.7));
         }
     }
@@ -496,8 +611,8 @@ impl Plugin for MixBox {
                     .font_weight(FontWeightKeyword::Thin)
                     .font_size(28.0)
                     .height(Pixels(40.0));
-                Label::new(cx, "One bar. Blue drums, orange growl, green sub, violet other. Red frame: in the drums' way at the hit. Amber: in the way just before it.")
-                    .height(Pixels(24.0));
+                Label::new(cx, "One bar. Each spot shows who is loudest there: blue drums, orange growl, green sub, violet other.").height(Pixels(22.0));
+                Label::new(cx, "Red frame: in the drums' way at the hit. Amber frame: in the way just before it. White corner: 3 dB or more lost.").height(Pixels(24.0));
                 labelled_box(cx, false);
                 HStack::new(cx, |cx| {
                     Label::new(cx, "").width(Pixels(LABEL_W + 6.0));
@@ -506,7 +621,7 @@ impl Plugin for MixBox {
                     }
                 })
                 .height(Pixels(20.0));
-                for i in 0..4 {
+                for i in 0..5 {
                     Label::new(cx, Data::lines.map(move |l| l.get(i).cloned().unwrap_or_default())).height(Pixels(22.0)).width(Pixels(860.0));
                 }
                 Label::new(cx, "Reference (a copy set to Reference on a reference track; play it once, then hold)").height(Pixels(24.0)).top(Pixels(8.0));
@@ -527,6 +642,7 @@ impl Plugin for MixBox {
                 HStack::new(cx, |cx| {
                     ParamButton::new(cx, Data::params, |p| &p.hold).with_label("Hold reference").width(Pixels(180.0));
                     ParamButton::new(cx, Data::params, |p| &p.clear).with_label("Clear all boxes").width(Pixels(180.0));
+                    ParamButton::new(cx, Data::params, |p| &p.snap).with_label("Line up with the beat").width(Pixels(200.0));
                 })
                 .height(Pixels(30.0))
                 .top(Pixels(4.0))
@@ -543,10 +659,10 @@ impl Plugin for MixBox {
         // a held reference comes back with the project
         if self.params.role.value() == Role::Reference && self.params.hold.value() {
             if let Ok(held) = self.params.held.read() {
-                if held.len() == 2 * CELLS {
-                    for i in 0..CELLS {
+                if held.len() == 2 * FCELLS {
+                    for i in 0..FCELLS {
                         REFERENCE.mid[i].store(held[i].to_bits(), Ordering::Relaxed);
-                        REFERENCE.side[i].store(held[CELLS + i].to_bits(), Ordering::Relaxed);
+                        REFERENCE.side[i].store(held[FCELLS + i].to_bits(), Ordering::Relaxed);
                     }
                     REFERENCE.stamp.store(clock_ms(), Ordering::Relaxed);
                     REFERENCE_HELD.store(true, Ordering::Relaxed);
@@ -554,9 +670,9 @@ impl Plugin for MixBox {
             }
         } else if let Ok(mut held) = self.params.held.write() {
             // room for the cells, so nothing is allocated while audio runs
-            if held.len() != 2 * CELLS {
+            if held.len() != 2 * FCELLS {
                 held.clear();
-                held.resize(2 * CELLS, 0.0);
+                held.resize(2 * FCELLS, 0.0);
             }
         }
         true
@@ -581,6 +697,7 @@ impl Plugin for MixBox {
                 SUB.clear();
                 OTHER.clear();
                 MASTER.clear();
+                BUS.clear();
                 if !REFERENCE_HELD.load(Ordering::Relaxed) {
                     REFERENCE.clear();
                 }
@@ -615,7 +732,9 @@ impl Plugin for MixBox {
             Role::Other => &OTHER,
             Role::Master => &MASTER,
             Role::Reference => &REFERENCE,
+            Role::Bus => &BUS,
         };
+        BAR_MS.store(((bar * 60_000.0 / tempo) as f32).to_bits(), Ordering::Relaxed);
         let main = buffer.as_slice_immutable();
         if main.is_empty() {
             return ProcessStatus::Normal;
@@ -626,12 +745,12 @@ impl Plugin for MixBox {
         let now = clock_ms();
         let mut wrote = false;
         for i in 0..n {
-            let col = column_at(pos + i as f64 * step, bar);
+            let col = step_at(pos + i as f64 * step, bar);
             if let Some(done) = grid.push(main[0][i], main[right][i], col) {
                 // each bar counts half, so the box settles in a few bars and still follows a change
                 let fresh = slot.seen();
                 for b in 0..BANDS {
-                    let k = b * COLS + done.col;
+                    let k = b * FINE + done.col;
                     for (cell, new) in [(&slot.mid[k], done.mid[b]), (&slot.side[k], done.side[b])] {
                         let old = f32::from_bits(cell.load(Ordering::Relaxed));
                         let v = if fresh && old > 0.0 { 0.5 * old + 0.5 * new } else { new };
@@ -650,10 +769,10 @@ impl Plugin for MixBox {
             if role == Role::Reference {
                 // kept for the project file; skipped when the window happens to be reading it
                 if let Ok(mut held) = self.params.held.try_write() {
-                    if held.len() == 2 * CELLS {
-                        for i in 0..CELLS {
+                    if held.len() == 2 * FCELLS {
+                        for i in 0..FCELLS {
                             held[i] = f32::from_bits(REFERENCE.mid[i].load(Ordering::Relaxed));
-                            held[CELLS + i] = f32::from_bits(REFERENCE.side[i].load(Ordering::Relaxed));
+                            held[FCELLS + i] = f32::from_bits(REFERENCE.side[i].load(Ordering::Relaxed));
                         }
                     }
                 }

@@ -17,3 +17,17 @@ To see where loudness is lost, put one more copy last on the master and set it t
 For a reference, put a fourth copy on a reference track, set it to Reference, play the reference alone for a few bars and switch "Hold reference" on. Its box stays, and is saved with the project.
 
 "Show" switches every box between the whole signal, the centre only and the sides only.
+
+## 1.0.1
+
+- **Timing.** A host gives every plugin the same song position, but each track hears the song late by
+  whatever sits before the copy, and by a different amount per track. 1.0.0 drew every bus where it heard
+  it, so the drums and the growl were shifted against each other and the collision marks were wrong. Now
+  the Master copy is used to line the buses up (the delays that make the buses add up to the master), and
+  "Line up with the beat" moves the picture so the hardest drum hit sits on a beat line. Without a Master
+  copy nothing can be lined up, and the Timing line says so.
+- **Rows.** The row filters are 24 dB per octave instead of 12, so a growl at 150 Hz no longer shows up
+  in the Sub row.
+- **Lost level.** A new role, "Growl + sub bus" (last on that bus), splits the lost level into what the
+  bus takes and what the master takes. Row figures are now the row's own totals. A copy hears its track
+  before the track's fader, so a fader pulled down after a copy counts as lost level too.

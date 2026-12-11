@@ -8,9 +8,11 @@
 //! compare with; switch "Hold reference" on once it has played and that box stays.
 //!
 //! The copies only listen: the sound passes through untouched.
+pub mod carve;
 pub mod grid;
 
 use grid::{beat_offset, coarse, lags, marks, step_at, to_db, Grid, BANDS, CELLS, COLS, FCELLS, FINE, ROW_NAMES, SILENT, SUBS};
+use carve::{Carver, MAX_CUT_DB};
 use nih_plug::prelude::*;
 use nih_plug_vizia::vizia::prelude::*;
 use nih_plug_vizia::vizia::vg;
@@ -90,6 +92,18 @@ static DRUMS_C: Slot = Slot::new();
 static GROWLS_C: Slot = Slot::new();
 static SUB_C: Slot = Slot::new();
 static OTHER_C: Slot = Slot::new();
+/// What has been painted out of the growls (0) and the sub (1): a cut in dB (0 or negative) per cell of the
+/// picture, as `f32` bits. Painted in any copy's window, applied by the copy on that bus.
+#[allow(clippy::declare_interior_mutable_const)]
+const NO_CUTS: [AtomicU32; CELLS] = [EMPTY; CELLS];
+static CUT: [[AtomicU32; CELLS]; 2] = [NO_CUTS; 2];
+/// Counts every change to the cuts, so the copy that owns them knows to keep them with the project.
+static CUT_REV: AtomicU32 = AtomicU32::new(0);
+/// How far the picture is from each carving copy's own clock, in fine steps (its delay against the master
+/// minus the move onto the beat). Kept with the cuts, so they land right before any window has been opened.
+static CUT_SHIFT: [AtomicI32; 2] = [AtomicI32::new(0), AtomicI32::new(0)];
+/// True once the window has lined the buses up from a Master copy in this session.
+static LINED: AtomicBool = AtomicBool::new(false);
 /// The growl + sub bus after its own devices: only used to say where level is lost.
 static BUS: Slot = Slot::new();
 /// How many fine steps later each bus shows up in the master than in its own copy: drums, growls, sub,
@@ -144,6 +158,17 @@ pub enum Show {
     Sides,
 }
 
+/// Which bus a click in the box carves.
+#[derive(Enum, Debug, PartialEq, Eq, Clone, Copy)]
+pub enum Carve {
+    #[name = "Off"]
+    Off,
+    #[name = "Growls"]
+    Growls,
+    #[name = "Sub"]
+    Sub,
+}
+
 #[derive(Params)]
 pub struct MixBoxParams {
     #[persist = "editor-state-1"]
@@ -167,6 +192,19 @@ pub struct MixBoxParams {
     /// Judge the buses as they are after a ceiling at full scale (the master clip) instead of as they leave.
     #[id = "ceil"]
     pub ceil: BoolParam,
+    /// Clicking in the box cuts this bus there.
+    #[id = "carve"]
+    pub carve: EnumParam<Carve>,
+    #[id = "cut_step"]
+    pub cut_step: FloatParam,
+    /// Every change of these switches removes all cuts from that bus.
+    #[id = "clear_g"]
+    pub clear_g: BoolParam,
+    #[id = "clear_s"]
+    pub clear_s: BoolParam,
+    /// The cuts of the bus this copy sits on (one per cell, then the shift they were painted at), saved with the project.
+    #[persist = "cuts"]
+    pub cuts: Arc<RwLock<Vec<f32>>>,
     /// A Reference copy stops listening and keeps its box.
     #[id = "hold"]
     pub hold: BoolParam,
@@ -187,7 +225,7 @@ impl Default for MixBoxParams {
                 .with_value_to_string(formatters::v2s_f32_rounded(1))
         };
         MixBoxParams {
-            editor_state: ViziaState::new(|| (900, 872)),
+            editor_state: ViziaState::new(|| (900, 964)),
             role: EnumParam::new("This is", Role::Drums),
             view: EnumParam::new("Show", Show::Whole),
             margin: db("Drums ahead at the hit", 10.0),
@@ -195,6 +233,14 @@ impl Default for MixBoxParams {
             snap: BoolParam::new("Kick on beat 1", true),
             nudge: IntParam::new("Move the picture (half beats)", 0, IntRange::Linear { min: 0, max: 7 }),
             ceil: BoolParam::new("After the master ceiling", true),
+            carve: EnumParam::new("Carve", Carve::Off),
+            cut_step: FloatParam::new("Cut per click", 3.0, FloatRange::Linear { min: 1.0, max: 12.0 })
+                .with_unit(" dB")
+                .with_step_size(0.5)
+                .with_value_to_string(formatters::v2s_f32_rounded(1)),
+            clear_g: BoolParam::new("Clear growl cuts", false),
+            clear_s: BoolParam::new("Clear sub cuts", false),
+            cuts: Arc::new(RwLock::new(Vec::new())),
             hold: BoolParam::new("Hold reference", false),
             clear: BoolParam::new("Clear", false),
             held: Arc::new(RwLock::new(Vec::new())),
@@ -207,6 +253,11 @@ pub struct MixBox {
     grid: Option<Grid>,
     /// The same measurement on the signal cut at full scale.
     grid_c: Option<Grid>,
+    /// Applies what has been carved out of this copy's bus.
+    carver: Option<Carver>,
+    last_clear_cuts: [Option<bool>; 2],
+    cut_rev_seen: u32,
+    saved_shift: i32,
     sample_rate: f32,
     last_clear: Option<bool>,
     was_playing: bool,
@@ -214,7 +265,7 @@ pub struct MixBox {
 
 impl Default for MixBox {
     fn default() -> Self {
-        MixBox { params: Arc::new(MixBoxParams::default()), grid: None, grid_c: None, sample_rate: 44100.0, last_clear: None, was_playing: false }
+        MixBox { params: Arc::new(MixBoxParams::default()), grid: None, grid_c: None, carver: None, last_clear_cuts: [None; 2], cut_rev_seen: u32::MAX, saved_shift: i32::MIN, sample_rate: 44100.0, last_clear: None, was_playing: false }
     }
 }
 
@@ -270,6 +321,7 @@ fn line_up(snap: bool, nudge: i32) {
     }
     let kick = if snap && DRUMS.seen() { beat_offset(&moved) } else { 0 };
     SNAP.store(kick - nudge * (FINE / 8) as i32, Ordering::Relaxed);
+    LINED.store(MASTER.seen(), Ordering::Relaxed);
 }
 
 /// How much quieter each cell leaves the master than the copies on the buses sent it in, in dB.
@@ -320,7 +372,7 @@ fn lost(x: f32) -> String {
 }
 
 /// The lines under the box.
-fn lines(p: &MixBoxParams) -> [String; 5] {
+fn lines(p: &MixBoxParams) -> [String; 6] {
     let view = p.view.value();
     let ceil = p.ceil.value();
     let shown = picture(view, ceil);
@@ -408,7 +460,27 @@ fn lines(p: &MixBoxParams) -> [String; 5] {
             ms(2)
         )
     };
-    [hit, run, lost_line, timing, seen]
+    let cut_of = |k: usize| {
+        let (mut n, mut deep) = (0, 0.0f32);
+        for c in CUT[k].iter() {
+            let v = f32::from_bits(c.load(Ordering::Relaxed));
+            if v < 0.0 {
+                n += 1;
+                deep = deep.min(v);
+            }
+        }
+        if n == 0 {
+            String::from("nothing")
+        } else {
+            format!("{n} spots, deepest {:.0} dB", -deep)
+        }
+    };
+    let carving = format!(
+        "Carved out: growls {}; sub {}. Set Carve, then click or drag in the box (shift or right click puts a spot back)",
+        cut_of(0),
+        cut_of(1)
+    );
+    [hit, run, lost_line, timing, carving, seen]
 }
 
 #[derive(Lens)]
@@ -444,11 +516,14 @@ impl Model for Data {
 /// One box: the mix (drums, growl and sub in their colours, with the collisions framed) or the reference.
 struct BoxView {
     reference: bool,
+    /// Painting: the button is down, and the cell painted last (so a drag paints each cell once).
+    drag: bool,
+    last: Option<(usize, usize)>,
 }
 
 impl BoxView {
     fn new(cx: &mut Context, reference: bool) -> Handle<'_, Self> {
-        Self { reference }.build(cx, |cx| {
+        Self { reference, drag: false, last: None }.build(cx, |cx| {
             Binding::new(cx, Data::tick, |cx, _| cx.needs_redraw());
         })
     }
@@ -473,9 +548,72 @@ fn strength(db: f32) -> f32 {
     ((db + 48.0) / 42.0).clamp(0.0, 1.0)
 }
 
+impl BoxView {
+    /// Cuts (or puts back) the cell under the mouse on the bus chosen with "Carve".
+    fn paint(&mut self, cx: &mut EventContext, erase: bool) {
+        let b = cx.cache.get_bounds(cx.current());
+        let (x, y) = (cx.mouse().cursorx, cx.mouse().cursory);
+        if b.w <= 0.0 || b.h <= 0.0 || x < b.x || y < b.y || x >= b.x + b.w || y >= b.y + b.h {
+            return;
+        }
+        let col = ((((x - b.x) / b.w) * COLS as f32) as usize).min(COLS - 1);
+        let row = BANDS - 1 - ((((y - b.y) / b.h) * BANDS as f32) as usize).min(BANDS - 1);
+        if self.last == Some((row, col)) {
+            return;
+        }
+        self.last = Some((row, col));
+        let params = Data::params.get(cx);
+        let k = match params.carve.value() {
+            Carve::Off => return,
+            Carve::Growls => 0,
+            Carve::Sub => 1,
+        };
+        let cell = &CUT[k][row * COLS + col];
+        let old = f32::from_bits(cell.load(Ordering::Relaxed));
+        let new = if erase { 0.0 } else { (old - params.cut_step.value()).max(-MAX_CUT_DB) };
+        cell.store(new.to_bits(), Ordering::Relaxed);
+        CUT_REV.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 impl View for BoxView {
     fn element(&self) -> Option<&'static str> {
         Some("mixbox")
+    }
+
+    fn event(&mut self, cx: &mut EventContext, event: &mut Event) {
+        if self.reference {
+            return;
+        }
+        event.map(|window_event, meta| match window_event {
+            WindowEvent::MouseDown(MouseButton::Left) => {
+                self.drag = true;
+                self.last = None;
+                cx.capture();
+                let erase = cx.modifiers().shift();
+                self.paint(cx, erase);
+                meta.consume();
+            }
+            WindowEvent::MouseDown(MouseButton::Right) => {
+                self.last = None;
+                self.paint(cx, true);
+                meta.consume();
+            }
+            WindowEvent::MouseUp(MouseButton::Left) => {
+                if self.drag {
+                    self.drag = false;
+                    cx.release();
+                    meta.consume();
+                }
+            }
+            WindowEvent::MouseMove(_, _) => {
+                if self.drag {
+                    let erase = cx.modifiers().shift();
+                    self.paint(cx, erase);
+                }
+            }
+            _ => {}
+        });
     }
 
     fn draw(&self, cx: &mut DrawContext, canvas: &mut Canvas) {
@@ -536,6 +674,23 @@ impl View for BoxView {
                     // the master gives back less here than the buses sent in
                     if loss.as_ref().map_or(false, |l| l[i] >= 3.0) {
                         fill(canvas, x + cw - 6.5, y + 1.5, 5.0, 5.0, vg::Color::rgbaf(1.0, 1.0, 1.0, 0.95));
+                    }
+                }
+            }
+        }
+
+        // what has been carved out: a dark notch from the top of the cell, as deep as the cut
+        if !self.reference {
+            for (k, edge) in [(0usize, (1.0, 0.80, 0.55)), (1usize, (0.55, 1.0, 0.88))] {
+                for row in 0..BANDS {
+                    for col in 0..COLS {
+                        let c = f32::from_bits(CUT[k][row * COLS + col].load(Ordering::Relaxed));
+                        if c < 0.0 {
+                            let (x, y) = cell(row, col);
+                            let h = ((ch - 1.0) * (-c / MAX_CUT_DB)).clamp(3.0, ch - 1.0);
+                            fill(canvas, x + 0.5, y + 0.5, cw - 1.0, h, vg::Color::rgbaf(0.0, 0.0, 0.0, 0.62));
+                            fill(canvas, x + 0.5, y + 0.5 + h - 1.5, cw - 1.0, 1.5, vg::Color::rgbaf(edge.0, edge.1, edge.2, 1.0));
+                        }
                     }
                 }
             }
@@ -645,7 +800,7 @@ impl Plugin for MixBox {
                     }
                 })
                 .height(Pixels(20.0));
-                for i in 0..5 {
+                for i in 0..6 {
                     Label::new(cx, Data::lines.map(move |l| l.get(i).cloned().unwrap_or_default())).height(Pixels(22.0)).width(Pixels(860.0));
                 }
                 Label::new(cx, "Reference (a copy set to Reference on a reference track; play it once, then hold)").height(Pixels(24.0)).top(Pixels(8.0));
@@ -668,6 +823,19 @@ impl Plugin for MixBox {
                 })
                 .height(Pixels(30.0));
                 HStack::new(cx, |cx| {
+                    setting(cx, "Carve", |p| &p.carve);
+                    setting(cx, "Cut per click", |p| &p.cut_step);
+                })
+                .height(Pixels(30.0))
+                .col_between(Pixels(20.0));
+                HStack::new(cx, |cx| {
+                    ParamButton::new(cx, Data::params, |p| &p.clear_g).with_label("Clear growl cuts").width(Pixels(180.0));
+                    ParamButton::new(cx, Data::params, |p| &p.clear_s).with_label("Clear sub cuts").width(Pixels(180.0));
+                })
+                .height(Pixels(30.0))
+                .top(Pixels(4.0))
+                .col_between(Pixels(20.0));
+                HStack::new(cx, |cx| {
                     ParamButton::new(cx, Data::params, |p| &p.hold).with_label("Hold reference").width(Pixels(180.0));
                     ParamButton::new(cx, Data::params, |p| &p.clear).with_label("Clear all boxes").width(Pixels(180.0));
                     ParamButton::new(cx, Data::params, |p| &p.snap).with_label("Kick on beat 1").width(Pixels(160.0));
@@ -686,6 +854,28 @@ impl Plugin for MixBox {
         self.sample_rate = buffer_config.sample_rate;
         self.grid = Some(Grid::new(buffer_config.sample_rate));
         self.grid_c = Some(Grid::new(buffer_config.sample_rate));
+        self.carver = Some(Carver::new(buffer_config.sample_rate));
+        // the cuts of this copy's bus come back with the project
+        let owner = match self.params.role.value() {
+            Role::Growls => Some(0usize),
+            Role::Sub => Some(1usize),
+            _ => None,
+        };
+        if let Ok(mut cuts) = self.params.cuts.write() {
+            if cuts.len() == CELLS + 1 {
+                if let Some(k) = owner {
+                    if cuts[..CELLS].iter().any(|c| *c < 0.0) {
+                        for i in 0..CELLS {
+                            CUT[k][i].store(cuts[i].to_bits(), Ordering::Relaxed);
+                        }
+                        CUT_SHIFT[k].store(cuts[CELLS] as i32, Ordering::Relaxed);
+                    }
+                }
+            } else {
+                cuts.clear();
+                cuts.resize(CELLS + 1, 0.0);
+            }
+        }
         // a held reference comes back with the project
         if self.params.role.value() == Role::Reference && self.params.hold.value() {
             if let Ok(held) = self.params.held.read() {
@@ -748,6 +938,45 @@ impl Plugin for MixBox {
             REFERENCE_HELD.store(hold, Ordering::Relaxed);
         }
 
+        // the two "clear cuts" switches work from any copy
+        for (k, now) in [(0usize, self.params.clear_g.value()), (1usize, self.params.clear_s.value())] {
+            if let Some(prev) = self.last_clear_cuts[k] {
+                if prev != now {
+                    for c in CUT[k].iter() {
+                        c.store(0, Ordering::Relaxed);
+                    }
+                    CUT_REV.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            self.last_clear_cuts[k] = Some(now);
+        }
+        // the copy on a carved bus keeps the cuts with the project and knows where the picture is on its clock
+        let owner = match role {
+            Role::Growls => Some((0usize, 1usize)),
+            Role::Sub => Some((1usize, 2usize)),
+            _ => None,
+        };
+        let mut shift = 0i32;
+        if let Some((k, lag)) = owner {
+            if LINED.load(Ordering::Relaxed) {
+                CUT_SHIFT[k].store(LAG[lag].load(Ordering::Relaxed) - SNAP.load(Ordering::Relaxed), Ordering::Relaxed);
+            }
+            shift = CUT_SHIFT[k].load(Ordering::Relaxed);
+            let rev = CUT_REV.load(Ordering::Relaxed);
+            if rev != self.cut_rev_seen || shift != self.saved_shift {
+                if let Ok(mut cuts) = self.params.cuts.try_write() {
+                    if cuts.len() == CELLS + 1 {
+                        for i in 0..CELLS {
+                            cuts[i] = f32::from_bits(CUT[k][i].load(Ordering::Relaxed));
+                        }
+                        cuts[CELLS] = shift as f32;
+                        self.cut_rev_seen = rev;
+                        self.saved_shift = shift;
+                    }
+                }
+            }
+        }
+
         let transport = context.transport();
         let (playing, pos, tempo) = (transport.playing, transport.pos_beats(), transport.tempo);
         let bar = transport.time_sig_numerator.unwrap_or(4).max(1) as f64 * 4.0 / transport.time_sig_denominator.unwrap_or(4).max(1) as f64;
@@ -781,7 +1010,7 @@ impl Plugin for MixBox {
             Role::Other => Some(&OTHER_C),
             _ => None,
         };
-        let main = buffer.as_slice_immutable();
+        let main = buffer.as_slice();
         if main.is_empty() {
             return ProcessStatus::Normal;
         }
@@ -792,9 +1021,28 @@ impl Plugin for MixBox {
         let mut wrote = false;
         for i in 0..n {
             let col = step_at(pos + i as f64 * step, bar);
+            // what has been carved out of this bus goes first, so the box shows the bus as it now is
+            let (mut l, mut r) = (main[0][i], main[right][i]);
+            if let (Some((k, _)), Some(carver)) = (owner, self.carver.as_mut()) {
+                if i % 16 == 0 {
+                    let p = (col as i32 + shift).rem_euclid(FINE as i32) as usize / SUBS;
+                    let mut want = [0.0f32; BANDS];
+                    for b in 0..BANDS {
+                        want[b] = f32::from_bits(CUT[k][b * COLS + p].load(Ordering::Relaxed));
+                    }
+                    carver.want(&want);
+                }
+                let (a, b) = carver.run(l, r);
+                l = a;
+                r = b;
+                main[0][i] = l;
+                if right == 1 {
+                    main[1][i] = r;
+                }
+            }
             // each bar counts half, so the box settles in a few bars and still follows a change
             let fresh = slot.seen();
-            if let Some(done) = grid.push(main[0][i], main[right][i], col) {
+            if let Some(done) = grid.push(l, r, col) {
                 for b in 0..BANDS {
                     let k = b * FINE + done.col;
                     for (cell, new) in [(&slot.mid[k], done.mid[b]), (&slot.side[k], done.side[b])] {
@@ -806,7 +1054,7 @@ impl Plugin for MixBox {
                 wrote = true;
             }
             if let Some(sc) = slot_c {
-                if let Some(done) = grid_c.push(main[0][i].clamp(-1.0, 1.0), main[right][i].clamp(-1.0, 1.0), col) {
+                if let Some(done) = grid_c.push(l.clamp(-1.0, 1.0), r.clamp(-1.0, 1.0), col) {
                     for b in 0..BANDS {
                         let k = b * FINE + done.col;
                         for (cell, new) in [(&sc.mid[k], done.mid[b]), (&sc.side[k], done.side[b])] {

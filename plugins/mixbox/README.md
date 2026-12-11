@@ -45,3 +45,13 @@ For a reference, put a fourth copy on a reference track, set it to Reference, pl
   arrive that loud, so the old numbers made the drums look far further ahead than they are. Switch
   "After the master ceiling" off to see the buses as they leave. Lost level is still counted on the buses
   as they leave.
+
+## 1.1.0: carving
+
+Set "Carve" to Growls or Sub, then click or drag in the box: every click takes "Cut per click" (3 dB) more
+out of that bus in that cell, down to 24 dB; shift-click or right-click puts a cell back. The copy on that
+bus makes the cut, with minimum-phase bells (no pre-ringing, no latency), at that point of every bar, and
+measures after its own cut, so the box shows the bus as it now is. The cuts are saved with the project by
+the copy on the carved bus. They repeat every bar: automate "Clear growl cuts" or the device's on switch
+for sections that should not have them. The timing of the cuts comes from the Master copy lining the
+buses up, so keep one on the master.

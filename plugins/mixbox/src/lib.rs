@@ -202,11 +202,11 @@ fn weigh() -> Vec<String> {
         let check = if (real - said).abs() > 8.0 {
             String::from(" They disagree: something reaches the master without a copy on it")
         } else if BUS.seen() {
-            format!(" After their copies the growls arrive {growl_db:+.1} dB, the sub {sub_db:+.1} dB")
+            format!(" Growls reach the bus {growl_db:+.1} dB, sub {sub_db:+.1} dB")
         } else {
             String::new()
         };
-        format!("Ceiling: between the drum hits the mix is at the ceiling {real:.0}% of the time (from the buses: {said:.0}%).{check}")
+        format!("Ceiling: between drum hits the mix is at the ceiling {real:.0}% of the time (from the buses: {said:.0}%).{check}")
     };
     if !w.known {
         return vec![ceiling, String::from("More growl: no growls heard yet"), String::new()];
@@ -214,7 +214,7 @@ fn weigh() -> Vec<String> {
     vec![
         ceiling,
         format!(
-            "More growl: growls 1 dB up are heard about {:.1} dB louder (the master eats the rest). Sub 1 dB down: growls about {:.1} dB louder",
+            "More growl: growls 1 dB up are heard about {:.1} dB louder (the master eats the rest). Sub 1 dB down gives them about {:.1} dB",
             w.growl_for_growl_up, w.growl_for_sub_down
         ),
         format!("More sub: sub 1 dB up costs the growls about {:.1} dB.", -w.growl_for_sub_up),
@@ -264,6 +264,8 @@ const MAX_LAG: usize = FINE / 2;
 static PLAYHEAD: AtomicU32 = AtomicU32::new(0);
 static PLAYING_AT: AtomicU64 = AtomicU64::new(0);
 static REFERENCE_HELD: AtomicBool = AtomicBool::new(false);
+/// "Hold the box": no copy writes into the picture, so it stays as it is when the song moves on.
+static FROZEN: AtomicBool = AtomicBool::new(false);
 
 fn clock_ms() -> u64 {
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
@@ -400,6 +402,9 @@ pub struct MixBoxParams {
     pub top: Arc<RwLock<Vec<f32>>>,
     #[id = "look"]
     pub look: EnumParam<Look>,
+    /// Every copy stops updating the picture (all boxes and lines keep what they show).
+    #[id = "freeze"]
+    pub freeze: BoolParam,
     /// A Reference copy stops listening and keeps its box.
     #[id = "hold"]
     pub hold: BoolParam,
@@ -444,6 +449,7 @@ impl Default for MixBoxParams {
                 .with_value_to_string(formatters::v2s_f32_rounded(1)),
             top: Arc::new(RwLock::new(vec![UNSET_DB])),
             look: EnumParam::new("Draw", Look::Stack),
+            freeze: BoolParam::new("Hold the box", false),
             hold: BoolParam::new("Hold reference", false),
             clear: BoolParam::new("Clear", false),
             held: Arc::new(RwLock::new(Vec::new())),
@@ -566,7 +572,8 @@ fn line_up(snap: bool, nudge: i32) {
 /// The finished mix against the reference: per cell, how many dB the mix is over (+) or under (-) it, both
 /// with their kick on beat 1 and each at its own level. `None` in a cell where neither plays.
 fn gap(view: Show) -> Option<([Option<f32>; CELLS], [f32; CELLS], [f32; CELLS])> {
-    if !MASTER.seen() || !REFERENCE.seen() {
+    // only against a held reference: one that is still listening is whatever its track last played
+    if !MASTER.seen() || !REFERENCE.seen() || !REFERENCE_HELD.load(Ordering::Relaxed) {
         return None;
     }
     let m = MASTER.power(view, -SNAP.load(Ordering::Relaxed));
@@ -681,6 +688,7 @@ fn lines(p: &MixBoxParams, weighed: &[String]) -> [String; 12] {
         yes(BUS.seen()),
         yes(MASTER.seen())
     );
+    let seen = if FROZEN.load(Ordering::Relaxed) { format!("{seen}. THE BOX IS HELD: nothing updates until Hold the box is switched off") } else { seen };
     let part = |name: &str, r: Option<(f32, usize, f32)>| match r {
         Some((all, row, worst)) if worst > 0.5 => format!("{name}: {} (most in {}: {worst:.1} dB)", lost(all), ROW_NAMES[row]),
         Some((all, _, _)) => format!("{name}: {}", lost(all)),
@@ -759,14 +767,14 @@ fn lines(p: &MixBoxParams, weighed: &[String]) -> [String; 12] {
         } else {
             let l = to_db(sent) - to_db(pic.m[hover]);
             if l >= 0.5 {
-                format!(" The master throws {l:.1} dB of it away")
+                format!(" Master takes {l:.1} dB.")
             } else {
-                String::from(" It all fits")
+                String::from(" All fits.")
             }
         };
         let against = match gap(view) {
             Some((g, _, _)) => match g[hover] {
-                Some(x) => format!(" Against the reference: {x:+.1} dB"),
+                Some(x) => format!(" Reference: {x:+.1} dB"),
                 None => String::new(),
             },
             None => String::new(),
@@ -791,10 +799,13 @@ fn lines(p: &MixBoxParams, weighed: &[String]) -> [String; 12] {
         3 => "other bus",
         _ => "",
     };
-    let rule = if depth <= 0.0 || who.is_empty() || clock_ms().saturating_sub(GIVE_AT.load(Ordering::Relaxed)) > 5000 {
+    let running = clock_ms().saturating_sub(GIVE_AT.load(Ordering::Relaxed)) < 1000;
+    let rule = if depth <= 0.0 || who.is_empty() {
         String::from("Rule: off. On the sub's copy, feed the growls to the sidechain and set \"Give way\": the sub then steps back only while the growls are loud")
     } else if !GIVE_KEYED.load(Ordering::Relaxed) {
         format!("Rule: the {who} would give way by up to {depth:.1} dB, but nothing arrives on that copy's sidechain")
+    } else if !running {
+        format!("Rule: the {who} gives way to its sidechain by up to {depth:.1} dB (the song is stopped)")
     } else {
         format!(
             "Rule: the {who} gives way to its sidechain by up to {depth:.1} dB. Now {:.1} dB, most lately {:.1} dB",
@@ -803,9 +814,9 @@ fn lines(p: &MixBoxParams, weighed: &[String]) -> [String; 12] {
         )
     };
     let part = |i: usize| weighed.get(i).cloned().unwrap_or_default();
-    let clap = if part(2).is_empty() { "" } else { " More clap space: raise \"Under the hit by\" on the pre-hit dip (the line \"Before the hits\" shows where it stands)" };
+    let clap = if part(2).is_empty() { "" } else { " More clap space: raise \"Under the hit by\" on the pre-hit dip" };
     let reference_line = match gap(view) {
-        None => String::from("Against the reference: none yet. Put a copy set to Reference on a reference track, play its drop, then Hold reference"),
+        None => String::from("Against the reference: none held. On the reference track's copy, play the reference's drop, then press Hold reference"),
         Some((_, mine, theirs)) => {
             let (all_m, all_r): (f32, f32) = (mine.iter().sum(), theirs.iter().sum());
             let (mut under_row, mut over_row) = ((0usize, 0.0f32), (0usize, 0.0f32));
@@ -841,6 +852,8 @@ struct Data {
     bars_seen: u32,
     /// What the moves are worth, as last worked out.
     weighed: Vec<String>,
+    /// Where "Hold the box" stood at the last look: a change sets it for every copy.
+    freeze_seen: bool,
 }
 
 enum Msg {
@@ -861,6 +874,11 @@ impl Model for Data {
                         LAST_PAINT.store(u32::MAX, Ordering::Relaxed);
                         CUT_REV.fetch_add(1, Ordering::Relaxed);
                     }
+                }
+                let freeze = self.params.freeze.value();
+                if freeze != self.freeze_seen {
+                    self.freeze_seen = freeze;
+                    FROZEN.store(freeze, Ordering::Relaxed);
                 }
                 let bars = self.params.bars.value().count();
                 if bars != self.bars_seen {
@@ -1219,9 +1237,13 @@ impl Plugin for MixBox {
         let params = self.params.clone();
         let state_for_ticker = self.params.editor_state.clone();
         create_vizia_editor(self.params.editor_state.clone(), ViziaTheming::Custom, move |cx, _| {
+            assets::register_noto_sans_regular(cx);
+            if params.freeze.value() {
+                FROZEN.store(true, Ordering::Relaxed);
+            }
             assets::register_noto_sans_light(cx);
             assets::register_noto_sans_thin(cx);
-            Data { params: params.clone(), lines: lines(&params, &[]).to_vec(), tick: 0, weighed: Vec::new(), clear_seen: [params.clear_g.value(), params.clear_s.value()], bars_seen: params.bars.value().count() }.build(cx);
+            Data { params: params.clone(), lines: lines(&params, &[]).to_vec(), tick: 0, weighed: Vec::new(), freeze_seen: params.freeze.value(), clear_seen: [params.clear_g.value(), params.clear_s.value()], bars_seen: params.bars.value().count() }.build(cx);
 
             // the boxes change without anybody touching the window, so it refreshes itself
             let state = state_for_ticker.clone();
@@ -1290,6 +1312,7 @@ impl Plugin for MixBox {
                 HStack::new(cx, |cx| {
                     setting(cx, "Cuts repeat every", |p| &p.bars);
                     ParamButton::new(cx, Data::params, |p| &p.cuts_on).with_label("Cuts on (this copy)").width(Pixels(180.0));
+                    ParamButton::new(cx, Data::params, |p| &p.freeze).with_label("Hold the box").width(Pixels(160.0));
                 })
                 .height(Pixels(30.0))
                 .col_between(Pixels(20.0));
@@ -1311,7 +1334,8 @@ impl Plugin for MixBox {
                 .col_between(Pixels(20.0));
             })
             .child_left(Pixels(20.0))
-            .child_top(Pixels(10.0));
+            .child_top(Pixels(10.0))
+            .color(Color::rgb(24, 24, 24));
         })
     }
 
@@ -1535,6 +1559,7 @@ impl Plugin for MixBox {
             Role::Other => Some(3),
             _ => None,
         };
+        let frozen = FROZEN.load(Ordering::Relaxed);
         let tally_shift = match tally_bus {
             Some(k) => shift_of(k),
             None => -SNAP.load(Ordering::Relaxed),
@@ -1581,7 +1606,7 @@ impl Plugin for MixBox {
             }
             let tc = (col as i32 + tally_shift).rem_euclid(FINE as i32) as usize / SUBS;
             if tc != self.tally_col {
-                if self.tally_col < COLS {
+                if self.tally_col < COLS && !frozen {
                     if let Some(k) = tally_bus {
                         for b in 0..NB {
                             SPREAD[k][self.tally_col][b].store(self.tally[b], Ordering::Relaxed);
@@ -1605,7 +1630,7 @@ impl Plugin for MixBox {
             // each bar counts half, so the box settles in a few bars and still follows a change. With cuts
             // that differ from bar to bar the box shows the bar just played, unmixed with the one before
             let fresh = slot.seen() && pattern == 1;
-            if let Some(done) = grid.push(l, r, col) {
+            if let (Some(done), false) = (grid.push(l, r, col), frozen) {
                 for b in 0..BANDS {
                     let k = b * FINE + done.col;
                     for (cell, new) in [(&slot.mid[k], done.mid[b]), (&slot.side[k], done.side[b])] {
@@ -1617,7 +1642,7 @@ impl Plugin for MixBox {
                 wrote = true;
             }
             if let Some(sc) = slot_c {
-                if let Some(done) = grid_c.push(l.clamp(-1.0, 1.0), r.clamp(-1.0, 1.0), col) {
+                if let (Some(done), false) = (grid_c.push(l.clamp(-1.0, 1.0), r.clamp(-1.0, 1.0), col), frozen) {
                     for b in 0..BANDS {
                         let k = b * FINE + done.col;
                         for (cell, new) in [(&sc.mid[k], done.mid[b]), (&sc.side[k], done.side[b])] {

@@ -103,3 +103,13 @@ buses up, so keep one on the master.
 - The reference is laid over the mix by its hits, so a reference whose drop sits a little off the grid
   (Creator: 62 ms early) still lines up. Switch "Kick on beat 1" off to leave both where they are.
 - The window is wider, so the long lines are no longer cut off.
+
+## 1.4.1
+
+- The lines under the box fit the window (the longest were cut off at the right).
+- The gap to the reference is only shown against a held reference; one that is still listening gave
+  nonsense (+13 dB in the template, where nothing was held).
+- "Hold the box": no copy updates the picture, so the readings of the drop stay when the song runs on
+  into the next section.
+- The rule line no longer says "off" while the song is stopped.
+- Regular-weight, darker text.

@@ -1052,6 +1052,7 @@ impl View for BoxView {
 
         // along the top: who holds the mix against the ceiling in that column, brighter the more of the time
         if !self.reference {
+            fill(canvas, b.x, b.y, b.w, 8.0, vg::Color::rgbaf(0.09, 0.09, 0.10, 1.0));
             for col in 0..COLS {
                 let color = match CAUSE[col].load(Ordering::Relaxed) {
                     0 => (0.20, 0.55, 0.93),
@@ -1060,7 +1061,7 @@ impl View for BoxView {
                     _ => continue,
                 };
                 let share = f32::from_bits(PREDICTED[col].load(Ordering::Relaxed)).clamp(0.0, 1.0);
-                fill(canvas, b.x + col as f32 * cw + 0.5, b.y, cw - 1.0, 5.0, vg::Color::rgbaf(color.0, color.1, color.2, 0.35 + 0.65 * (share * 2.0).min(1.0)));
+                fill(canvas, b.x + col as f32 * cw + 0.5, b.y, cw - 1.0, 6.0, vg::Color::rgbaf(color.0, color.1, color.2, 0.35 + 0.65 * (share * 2.0).min(1.0)));
             }
         }
 

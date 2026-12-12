@@ -87,3 +87,10 @@ buses up, so keep one on the master.
   heard; how far the growl is under the drum that follows.
 - A strip along the top of the box shows which bus holds the mix against the ceiling in each column.
   Red in a spot says something is lost there; the strip says what to move to get it back.
+
+## 1.3.1
+
+- What a move is worth is worked out on the buses as they reach the master: a copy hears its bus before the
+  track's fader and the growl + sub bus, so the growls (-3 dB group fader on distructo) and the sub went
+  into the sum too hot, and 1.3.0 said the mix was at the ceiling 28% of the time against a measured 19%.
+  The Bus copy now supplies both level changes.

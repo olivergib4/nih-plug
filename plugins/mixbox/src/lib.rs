@@ -148,6 +148,25 @@ fn weigh() -> Vec<String> {
     if !GROWLS.seen() && !SUB.seen() && !DRUMS.seen() {
         return vec![String::from("Ceiling: waiting for the song to play"), String::new(), String::new()];
     }
+    // a copy hears its bus before the track's fader and before whatever the growl + sub bus does to it.
+    // The Bus copy hears both after all that: the growls' level change is read off the rows only they
+    // fill (600 Hz up), the sub's off the two lowest rows
+    let pic = picture(Show::Whole, false);
+    let arrives = |rows: std::ops::Range<usize>, part: &[f32; CELLS]| -> f32 {
+        let (mut after, mut before) = (0.0f32, 0.0f32);
+        for row in rows {
+            for c in 0..COLS {
+                after += pic.bus[row * COLS + c];
+                before += part[row * COLS + c];
+            }
+        }
+        if BUS.seen() && after > 1e-9 && before > 1e-9 {
+            (10.0 * (after / before).log10()).clamp(-24.0, 12.0)
+        } else {
+            0.0
+        }
+    };
+    let (growl_db, sub_db) = (arrives(4..BANDS, &pic.g), arrives(0..2, &pic.s));
     let mut h: [Vec<[f32; NB]>; BUSES] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
     let mut counts = [0u32; NB];
     for k in 0..BUSES {
@@ -155,7 +174,12 @@ fn weigh() -> Vec<String> {
             for b in 0..NB {
                 counts[b] = SPREAD[k][c][b].load(Ordering::Relaxed);
             }
-            h[k].push(budget::shares(&counts));
+            let spread = budget::shares(&counts);
+            h[k].push(match k {
+                1 if growl_db.abs() > 0.05 => budget::scaled(&spread, growl_db),
+                2 if sub_db.abs() > 0.05 => budget::scaled(&spread, sub_db),
+                _ => spread,
+            });
         }
     }
     let w = worth(&h);
@@ -175,8 +199,14 @@ fn weigh() -> Vec<String> {
         format!("Ceiling: between the drum hits the buses add up to over the ceiling {:.0}% of the time", 100.0 * said / n as f32)
     } else {
         let (real, said) = (100.0 * real / n as f32, 100.0 * said / n as f32);
-        let check = if (real - said).abs() > 8.0 { ". They disagree: something reaches the master that has no copy on it, or a bus is changed after its copy" } else { "" };
-        format!("Ceiling: between the drum hits the mix is at the ceiling {real:.0}% of the time (worked out from the buses: {said:.0}%){check}")
+        let check = if (real - said).abs() > 8.0 {
+            String::from(" They disagree: something reaches the master without a copy on it")
+        } else if BUS.seen() {
+            format!(" After their copies the growls arrive {growl_db:+.1} dB, the sub {sub_db:+.1} dB")
+        } else {
+            String::new()
+        };
+        format!("Ceiling: between the drum hits the mix is at the ceiling {real:.0}% of the time (from the buses: {said:.0}%).{check}")
     };
     if !w.known {
         return vec![ceiling, String::from("More growl: no growls heard yet"), String::new()];
@@ -730,10 +760,7 @@ fn lines(p: &MixBoxParams, weighed: &[String]) -> [String; 11] {
         )
     };
     let part = |i: usize| weighed.get(i).cloned().unwrap_or_default();
-    let clap = match m.closest_run {
-        Some(c) => format!(" More clap space: the growl is {c:.1} dB under the drum that follows at its closest; \"Under the hit by\" on the pre-hit dip adds to that"),
-        None => String::new(),
-    };
+    let clap = if part(2).is_empty() { "" } else { " More clap space: raise \"Under the hit by\" on the pre-hit dip (the line \"Before the hits\" shows where it stands)" };
     [hit, run, lost_line, timing, part(0), part(1), format!("{}{clap}", part(2)), under, rule, carving, seen]
 }
 

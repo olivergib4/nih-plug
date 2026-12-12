@@ -74,3 +74,16 @@ buses up, so keep one on the master.
 - Ctrl-click sets a whole row (a bus out of one range for the whole bar), Alt-click a whole column (out
   of one moment in every range).
 - With cuts longer than one bar the box shows the bar just played instead of an average of the last few.
+
+## 1.3.0: what a move is worth
+
+- Every bus copy keeps how its waveform is spread over level in each column of the bar. Folded together
+  these say how much of the time the mix is at the master's ceiling, and what that share would be with a
+  bus a dB up or down. On distructo's stems the share matches the real clip to within a point per column,
+  and the growl gains come out 0.07 to 0.09 dB under the real ones.
+- New lines under the box: how much of the time the mix is at the ceiling between the drum hits (measured
+  by the Master copy, and as worked out from the buses: if they disagree, something reaches the master
+  without a copy on it); what 1 dB more growl, 1 dB less sub and 1 dB more sub do to the growl that is
+  heard; how far the growl is under the drum that follows.
+- A strip along the top of the box shows which bus holds the mix against the ceiling in each column.
+  Red in a spot says something is lost there; the strip says what to move to get it back.

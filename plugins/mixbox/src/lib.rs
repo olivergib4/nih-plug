@@ -10,11 +10,13 @@
 //! The copies only listen, with two exceptions: what is painted out of the growls or the sub in the box is
 //! cut by the copy on that bus, and a copy can give way to whatever is fed to its sidechain (the sub's
 //! copy gets the growls: while they are loud the sub steps back, where they rest it is back in full).
+pub mod budget;
 pub mod carve;
 pub mod giveway;
 pub mod grid;
 
 use grid::{beat_offset, coarse, lags, marks, step_at, to_db, Grid, BANDS, CELLS, COLS, FCELLS, FINE, ROW_NAMES, SILENT, SUBS};
+use budget::{worth, BUSES, NB};
 use carve::{Carver, MAX_CUT_DB};
 use giveway::{GiveWay, UNSET_DB};
 use nih_plug::prelude::*;
@@ -124,6 +126,70 @@ static GIVE_MOST: AtomicU32 = AtomicU32::new(0);
 static GIVE_ROLE: AtomicU32 = AtomicU32::new(0);
 static GIVE_KEYED: AtomicBool = AtomicBool::new(false);
 static GIVE_AT: AtomicU64 = AtomicU64::new(0);
+
+/// How each bus's waveform is spread over level in every column of the bar (counts per level step), lined
+/// up with the picture: drums, growls, sub, other. What a move would buy is worked out from these.
+#[allow(clippy::declare_interior_mutable_const)]
+const NO_SPREAD: [AtomicU32; NB] = [EMPTY; NB];
+#[allow(clippy::declare_interior_mutable_const)]
+const NO_SPREADS: [[AtomicU32; NB]; COLS] = [NO_SPREAD; COLS];
+static SPREAD: [[[AtomicU32; NB]; COLS]; BUSES] = [NO_SPREADS; BUSES];
+/// Per column: the share of time the master's output sits at the ceiling, as the Master copy measures it
+/// (`f32` bits), and what the buses predict for it; and the bus that holds the mix there (255 = none).
+static AT_CEILING: [AtomicU32; COLS] = [EMPTY; COLS];
+static PREDICTED: [AtomicU32; COLS] = [EMPTY; COLS];
+#[allow(clippy::declare_interior_mutable_const)]
+const NO_CAUSE: AtomicU32 = AtomicU32::new(255);
+static CAUSE: [AtomicU32; COLS] = [NO_CAUSE; COLS];
+
+/// Works out what the moves are worth from what the copies heard (done by the window, about once a second):
+/// the line about the ceiling, and the two about what a dB on the growls or the sub buys.
+fn weigh() -> Vec<String> {
+    if !GROWLS.seen() && !SUB.seen() && !DRUMS.seen() {
+        return vec![String::from("Ceiling: waiting for the song to play"), String::new(), String::new()];
+    }
+    let mut h: [Vec<[f32; NB]>; BUSES] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    let mut counts = [0u32; NB];
+    for k in 0..BUSES {
+        for c in 0..COLS {
+            for b in 0..NB {
+                counts[b] = SPREAD[k][c][b].load(Ordering::Relaxed);
+            }
+            h[k].push(budget::shares(&counts));
+        }
+    }
+    let w = worth(&h);
+    let (mut real, mut said, mut n) = (0.0f32, 0.0f32, 0);
+    for c in 0..COLS {
+        PREDICTED[c].store(w.at_ceiling[c].to_bits(), Ordering::Relaxed);
+        CAUSE[c].store(w.cause[c] as u32, Ordering::Relaxed);
+        if w.cause[c] != 0 {
+            real += f32::from_bits(AT_CEILING[c].load(Ordering::Relaxed));
+            said += w.at_ceiling[c];
+            n += 1;
+        }
+    }
+    let ceiling = if n == 0 {
+        String::from("Ceiling: the drums hold the mix at the ceiling everywhere")
+    } else if !MASTER.seen() {
+        format!("Ceiling: between the drum hits the buses add up to over the ceiling {:.0}% of the time", 100.0 * said / n as f32)
+    } else {
+        let (real, said) = (100.0 * real / n as f32, 100.0 * said / n as f32);
+        let check = if (real - said).abs() > 8.0 { ". They disagree: something reaches the master that has no copy on it, or a bus is changed after its copy" } else { "" };
+        format!("Ceiling: between the drum hits the mix is at the ceiling {real:.0}% of the time (worked out from the buses: {said:.0}%){check}")
+    };
+    if !w.known {
+        return vec![ceiling, String::from("More growl: no growls heard yet"), String::new()];
+    }
+    vec![
+        ceiling,
+        format!(
+            "More growl: growls 1 dB up are heard about {:.1} dB louder (the master eats the rest). Sub 1 dB down: growls about {:.1} dB louder",
+            w.growl_for_growl_up, w.growl_for_sub_down
+        ),
+        format!("More sub: sub 1 dB up costs the growls about {:.1} dB.", -w.growl_for_sub_up),
+    ]
+}
 
 /// Which bar of the pattern the picture is in.
 fn pattern_bar() -> usize {
@@ -250,7 +316,7 @@ impl Bars {
 
 #[derive(Params)]
 pub struct MixBoxParams {
-    #[persist = "editor-state-2"]
+    #[persist = "editor-state-3"]
     editor_state: Arc<ViziaState>,
     #[id = "role"]
     pub role: EnumParam<Role>,
@@ -319,7 +385,7 @@ impl Default for MixBoxParams {
                 .with_value_to_string(formatters::v2s_f32_rounded(1))
         };
         MixBoxParams {
-            editor_state: ViziaState::new(|| (900, 1086)),
+            editor_state: ViziaState::new(|| (900, 1176)),
             role: EnumParam::new("This is", Role::Drums),
             view: EnumParam::new("Show", Show::Whole),
             margin: db("Drums ahead at the hit", 10.0),
@@ -361,6 +427,12 @@ pub struct MixBox {
     give: Option<GiveWay>,
     saved_top: f32,
     give_most: f32,
+    /// How this copy's bus is spread over level in the column being played, and which column that is.
+    tally: [u32; NB],
+    tally_col: usize,
+    /// The Master copy: samples at the ceiling and samples in all, in the column being played.
+    ceiling_hit: u32,
+    ceiling_n: u32,
     last_clear_cuts: [Option<bool>; 2],
     cut_rev_seen: u32,
     saved_shift: i32,
@@ -371,7 +443,7 @@ pub struct MixBox {
 
 impl Default for MixBox {
     fn default() -> Self {
-        MixBox { params: Arc::new(MixBoxParams::default()), grid: None, grid_c: None, carver: None, give: None, saved_top: UNSET_DB, give_most: 0.0, last_clear_cuts: [None; 2], cut_rev_seen: u32::MAX, saved_shift: i32::MIN, sample_rate: 44100.0, last_clear: None, was_playing: false }
+        MixBox { params: Arc::new(MixBoxParams::default()), grid: None, grid_c: None, carver: None, give: None, saved_top: UNSET_DB, give_most: 0.0, tally: [0; NB], tally_col: usize::MAX, ceiling_hit: 0, ceiling_n: 0, last_clear_cuts: [None; 2], cut_rev_seen: u32::MAX, saved_shift: i32::MIN, sample_rate: 44100.0, last_clear: None, was_playing: false }
     }
 }
 
@@ -490,7 +562,7 @@ fn lost(x: f32) -> String {
 }
 
 /// The lines under the box.
-fn lines(p: &MixBoxParams) -> [String; 8] {
+fn lines(p: &MixBoxParams, weighed: &[String]) -> [String; 11] {
     let view = p.view.value();
     let ceil = p.ceil.value();
     let shown = picture(view, ceil);
@@ -657,7 +729,12 @@ fn lines(p: &MixBoxParams) -> [String; 8] {
             f32::from_bits(GIVE_MOST.load(Ordering::Relaxed))
         )
     };
-    [hit, run, lost_line, timing, under, rule, carving, seen]
+    let part = |i: usize| weighed.get(i).cloned().unwrap_or_default();
+    let clap = match m.closest_run {
+        Some(c) => format!(" More clap space: the growl is {c:.1} dB under the drum that follows at its closest; \"Under the hit by\" on the pre-hit dip adds to that"),
+        None => String::new(),
+    };
+    [hit, run, lost_line, timing, part(0), part(1), format!("{}{clap}", part(2)), under, rule, carving, seen]
 }
 
 #[derive(Lens)]
@@ -669,6 +746,8 @@ struct Data {
     clear_seen: [bool; 2],
     /// The pattern length this window last showed: a change sets it for the project.
     bars_seen: u32,
+    /// What the moves are worth, as last worked out.
+    weighed: Vec<String>,
 }
 
 enum Msg {
@@ -699,8 +778,11 @@ impl Model for Data {
                 if self.tick % 10 == 0 {
                     line_up(self.params.snap.value(), self.params.nudge.value());
                 }
+                if self.tick % 20 == 5 {
+                    self.weighed = weigh();
+                }
                 if self.tick % 6 == 0 {
-                    let l = lines(&self.params).to_vec();
+                    let l = lines(&self.params, &self.weighed).to_vec();
                     if l != self.lines {
                         self.lines = l;
                     }
@@ -941,6 +1023,20 @@ impl View for BoxView {
             }
         }
 
+        // along the top: who holds the mix against the ceiling in that column, brighter the more of the time
+        if !self.reference {
+            for col in 0..COLS {
+                let color = match CAUSE[col].load(Ordering::Relaxed) {
+                    0 => (0.20, 0.55, 0.93),
+                    1 => (0.96, 0.45, 0.19),
+                    2 => (0.0, 0.72, 0.58),
+                    _ => continue,
+                };
+                let share = f32::from_bits(PREDICTED[col].load(Ordering::Relaxed)).clamp(0.0, 1.0);
+                fill(canvas, b.x + col as f32 * cw + 0.5, b.y, cw - 1.0, 5.0, vg::Color::rgbaf(color.0, color.1, color.2, 0.35 + 0.65 * (share * 2.0).min(1.0)));
+            }
+        }
+
         // the four beats of the bar, and where the song is now
         for beat in 1..4 {
             let x = b.x + (beat * COLS / 4) as f32 * cw;
@@ -1017,7 +1113,7 @@ impl Plugin for MixBox {
         create_vizia_editor(self.params.editor_state.clone(), ViziaTheming::Custom, move |cx, _| {
             assets::register_noto_sans_light(cx);
             assets::register_noto_sans_thin(cx);
-            Data { params: params.clone(), lines: lines(&params).to_vec(), tick: 0, clear_seen: [params.clear_g.value(), params.clear_s.value()], bars_seen: params.bars.value().count() }.build(cx);
+            Data { params: params.clone(), lines: lines(&params, &[]).to_vec(), tick: 0, weighed: Vec::new(), clear_seen: [params.clear_g.value(), params.clear_s.value()], bars_seen: params.bars.value().count() }.build(cx);
 
             // the boxes change without anybody touching the window, so it refreshes itself
             let state = state_for_ticker.clone();
@@ -1038,7 +1134,8 @@ impl Plugin for MixBox {
                     .font_size(28.0)
                     .height(Pixels(40.0));
                 Label::new(cx, "One bar. Stack: every spot is filled as far as the master lets it through, split into blue drums, green sub, orange growl, violet other.").height(Pixels(22.0));
-                Label::new(cx, "Red on top: what the master throws away there. White frame: in the drums' way at the hit. Amber frame: in the way just before it.").height(Pixels(24.0));
+                Label::new(cx, "Red on top: what the master throws away there. White frame: in the drums' way at the hit. Amber frame: in the way just before it.").height(Pixels(22.0));
+                Label::new(cx, "Strip along the top: who holds the mix against the ceiling at that moment (brighter = more of the time). That is the bus to move.").height(Pixels(24.0));
                 labelled_box(cx, false);
                 HStack::new(cx, |cx| {
                     Label::new(cx, "").width(Pixels(LABEL_W + 6.0));
@@ -1047,7 +1144,7 @@ impl Plugin for MixBox {
                     }
                 })
                 .height(Pixels(20.0));
-                for i in 0..8 {
+                for i in 0..11 {
                     Label::new(cx, Data::lines.map(move |l| l.get(i).cloned().unwrap_or_default())).height(Pixels(22.0)).width(Pixels(860.0));
                 }
                 Label::new(cx, "Reference (a copy set to Reference on a reference track; play it once, then hold)").height(Pixels(24.0)).top(Pixels(8.0));
@@ -1208,6 +1305,13 @@ impl Plugin for MixBox {
                 GROWLS_C.clear();
                 SUB_C.clear();
                 OTHER_C.clear();
+                for bus in SPREAD.iter() {
+                    for col in bus.iter() {
+                        for b in col.iter() {
+                            b.store(0, Ordering::Relaxed);
+                        }
+                    }
+                }
                 if !REFERENCE_HELD.load(Ordering::Relaxed) {
                     REFERENCE.clear();
                 }
@@ -1314,6 +1418,18 @@ impl Plugin for MixBox {
         let gives = matches!(role, Role::Growls | Role::Sub | Role::Other);
         let depth = if gives { self.params.give.value() } else { 0.0 };
         let side = aux.inputs.first().map(|b| b.as_slice_immutable()).filter(|sc| !sc.is_empty() && sc[0].len() >= n);
+        // where this copy's column sits in the picture
+        let tally_bus = match role {
+            Role::Drums => Some(0usize),
+            Role::Growls => Some(1),
+            Role::Sub => Some(2),
+            Role::Other => Some(3),
+            _ => None,
+        };
+        let tally_shift = match tally_bus {
+            Some(k) => shift_of(k),
+            None => -SNAP.load(Ordering::Relaxed),
+        };
         for i in 0..n {
             let here = pos + i as f64 * step;
             let col = step_at(here, bar);
@@ -1353,6 +1469,29 @@ impl Plugin for MixBox {
                 if right == 1 {
                     main[1][i] = r;
                 }
+            }
+            let tc = (col as i32 + tally_shift).rem_euclid(FINE as i32) as usize / SUBS;
+            if tc != self.tally_col {
+                if self.tally_col < COLS {
+                    if let Some(k) = tally_bus {
+                        for b in 0..NB {
+                            SPREAD[k][self.tally_col][b].store(self.tally[b], Ordering::Relaxed);
+                        }
+                    } else if role == Role::Master && self.ceiling_n > 0 {
+                        AT_CEILING[self.tally_col].store((self.ceiling_hit as f32 / self.ceiling_n as f32).to_bits(), Ordering::Relaxed);
+                    }
+                }
+                self.tally = [0; NB];
+                self.ceiling_hit = 0;
+                self.ceiling_n = 0;
+                self.tally_col = tc;
+            }
+            if tally_bus.is_some() {
+                self.tally[budget::bin(l)] += 1;
+                self.tally[budget::bin(r)] += 1;
+            } else if role == Role::Master {
+                self.ceiling_n += 2;
+                self.ceiling_hit += (l.abs() >= 0.999) as u32 + (r.abs() >= 0.999) as u32;
             }
             // each bar counts half, so the box settles in a few bars and still follows a change. With cuts
             // that differ from bar to bar the box shows the bar just played, unmixed with the one before

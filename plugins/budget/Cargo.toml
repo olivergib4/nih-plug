@@ -1,6 +1,6 @@
 [package]
 name = "budget"
-version = "1.2.3"
+version = "1.2.4"
 edition = "2021"
 authors = ["OGII"]
 license = "GPL-3.0-or-later"

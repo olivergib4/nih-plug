@@ -8,13 +8,15 @@ use nih_plug_vizia::vizia::prelude::*;
 use nih_plug_vizia::widgets::*;
 use nih_plug_vizia::{assets, create_vizia_editor, ViziaState, ViziaTheming};
 use std::num::NonZeroU32;
-use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::Arc;
 
 #[derive(Params)]
 pub struct ClapShaperParams {
     #[persist = "editor-state"]
     editor_state: Arc<ViziaState>,
+    /// The window: whether the fine settings are shown (sets its size).
+    pub more: Arc<AtomicBool>,
     #[id = "on"]
     pub on: BoolParam,
     #[id = "thr"]
@@ -67,8 +69,11 @@ fn ms(name: &str, default: f32, min: f32, max: f32) -> FloatParam {
 
 impl Default for ClapShaperParams {
     fn default() -> Self {
+        let more = Arc::new(AtomicBool::new(false));
+        let m = more.clone();
         ClapShaperParams {
-            editor_state: ViziaState::new(|| (380, 900)),
+            editor_state: ViziaState::new(move || if m.load(Ordering::Relaxed) { (380, 762) } else { (380, 300) }),
+            more,
             on: BoolParam::new("On", true),
             thr: db("Trigger within", 12.0, 3.0, 40.0),
             key: BoolParam::new("Trigger from sidechain", false),
@@ -143,9 +148,28 @@ impl Default for ClapShaper {
 struct Data {
     params: Arc<ClapShaperParams>,
     status: Arc<Status>,
+    more: bool,
 }
 
-impl Model for Data {}
+enum Msg {
+    More,
+}
+
+impl Model for Data {
+    fn event(&mut self, cx: &mut EventContext, event: &mut Event) {
+        event.map(|e, _| match e {
+            Msg::More => {
+                self.more = !self.more;
+                self.params.more.store(self.more, Ordering::Relaxed);
+                cx.emit(GuiContextEvent::Resize);
+            }
+        });
+    }
+}
+
+fn section(cx: &mut Context, name: &str) {
+    Label::new(cx, name).class("section").height(Pixels(20.0)).top(Pixels(8.0));
+}
 
 fn row<P, FMap>(cx: &mut Context, label: &str, map: FMap)
 where
@@ -153,10 +177,10 @@ where
     FMap: Fn(&Arc<ClapShaperParams>) -> &P + Copy + 'static,
 {
     HStack::new(cx, |cx| {
-        Label::new(cx, label).width(Pixels(130.0)).child_top(Stretch(1.0)).child_bottom(Stretch(1.0));
+        Label::new(cx, label).class("plabel").width(Pixels(130.0));
         ParamSlider::new(cx, Data::params, map).width(Pixels(200.0));
     })
-    .height(Pixels(32.0))
+    .height(Pixels(28.0))
     .col_between(Pixels(8.0));
 }
 
@@ -187,49 +211,59 @@ impl Plugin for ClapShaper {
         let params = self.params.clone();
         let status = self.status.clone();
         create_vizia_editor(self.params.editor_state.clone(), ViziaTheming::Custom, move |cx, _| {
+            assets::register_noto_sans_regular(cx);
             assets::register_noto_sans_light(cx);
             assets::register_noto_sans_thin(cx);
-            Data { params: params.clone(), status: status.clone() }.build(cx);
+            let _ = cx.add_stylesheet(include_style!("src/theme.css"));
+            Data { params: params.clone(), status: status.clone(), more: params.more.load(Ordering::Relaxed) }.build(cx);
             VStack::new(cx, |cx| {
-                Label::new(cx, "Clap Shaper")
-                    .font_family(vec![FamilyOwned::Name(String::from(assets::NOTO_SANS))])
-                    .font_weight(FontWeightKeyword::Thin)
-                    .font_size(28.0)
-                    .height(Pixels(44.0));
-                Label::new(cx, "Last on the clap's bus, before the drum clip.").height(Pixels(26.0));
+                Label::new(cx, "Clap Shaper").class("title").height(Pixels(34.0));
+                Label::new(cx, "Shapes the clap. Last on the clap's bus").class("sub").height(Pixels(22.0));
                 row(cx, "On", |p| &p.on);
-                Label::new(cx, "MAIN").height(Pixels(26.0)).top(Pixels(8.0));
                 row(cx, "Body", |p| &p.body_db);
                 row(cx, "Width", |p| &p.body_side_db);
                 row(cx, "Push into the clip", |p| &p.push_db);
                 row(cx, "Tail dip", |p| &p.tail_db);
                 row(cx, "Left/right split", |p| &p.tone_db);
-                Label::new(cx, "FINE: trigger").height(Pixels(26.0)).top(Pixels(14.0));
-                row(cx, "Trigger within", |p| &p.thr);
-                row(cx, "Trigger from sidechain", |p| &p.key);
-                Label::new(cx, "FINE: body (150 Hz to 1.5 kHz)").height(Pixels(26.0)).top(Pixels(8.0));
-                row(cx, "From", |p| &p.body_from);
-                row(cx, "To", |p| &p.body_to);
-                Label::new(cx, "FINE: push").height(Pixels(26.0)).top(Pixels(8.0));
-                row(cx, "From", |p| &p.push_from);
-                row(cx, "To", |p| &p.push_to);
-                Label::new(cx, "FINE: tail").height(Pixels(26.0)).top(Pixels(8.0));
-                row(cx, "From", |p| &p.tail_from);
-                row(cx, "To", |p| &p.tail_to);
-                row(cx, "Above", |p| &p.split);
-                row(cx, "To centre by", |p| &p.centre_db);
-                Label::new(cx, "FINE: lean (starts left, ends right)").height(Pixels(26.0)).top(Pixels(8.0));
-                row(cx, "Lean by", |p| &p.lean_db);
-                Label::new(
-                    cx,
-                    Data::status.map(|s| {
-                        format!("claps seen {}    gain now {:+.1} dB", s.claps.load(Ordering::Relaxed), s.gain_tenths.load(Ordering::Relaxed) as f32 / 10.0)
-                    }),
-                )
+                HStack::new(cx, |cx| {
+                    Button::new(cx, |cx| cx.emit(Msg::More), |cx| Label::new(cx, Data::more.map(|m| if *m { "Less" } else { "More settings" })));
+                    Label::new(
+                        cx,
+                        Data::status.map(|s| format!("claps {}   gain {:+.1} dB", s.claps.load(Ordering::Relaxed), s.gain_tenths.load(Ordering::Relaxed) as f32 / 10.0)),
+                    )
+                    .class("sub")
+                    .top(Pixels(5.0));
+                })
                 .height(Pixels(30.0))
-                .top(Pixels(8.0));
+                .top(Pixels(10.0))
+                .col_between(Pixels(10.0));
+                Binding::new(cx, Data::more, |cx, more| {
+                    if more.get(cx) {
+                        VStack::new(cx, |cx| {
+                            section(cx, "TRIGGER");
+                            row(cx, "Trigger within", |p| &p.thr);
+                            row(cx, "From the sidechain", |p| &p.key);
+                            section(cx, "BODY RANGE");
+                            row(cx, "From", |p| &p.body_from);
+                            row(cx, "To", |p| &p.body_to);
+                            section(cx, "PUSH TIMING");
+                            row(cx, "From", |p| &p.push_from);
+                            row(cx, "To", |p| &p.push_to);
+                            section(cx, "TAIL");
+                            row(cx, "From", |p| &p.tail_from);
+                            row(cx, "To", |p| &p.tail_to);
+                            row(cx, "Above", |p| &p.split);
+                            row(cx, "To centre by", |p| &p.centre_db);
+                            section(cx, "LEAN (STARTS LEFT, ENDS RIGHT)");
+                            row(cx, "Lean by", |p| &p.lean_db);
+                        })
+                        .height(Auto);
+                    }
+                });
             })
-            .child_left(Pixels(20.0))
+            .class("root")
+            .child_left(Pixels(16.0))
+            .child_right(Pixels(16.0))
             .child_top(Pixels(10.0));
         })
     }

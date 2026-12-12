@@ -6,7 +6,7 @@ use nih_plug_vizia::vizia::prelude::*;
 use nih_plug_vizia::widgets::*;
 use nih_plug_vizia::{assets, create_vizia_editor, ViziaState, ViziaTheming};
 use std::num::NonZeroU32;
-use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::Arc;
 
 #[derive(Enum, Debug, PartialEq, Eq, Clone, Copy)]
@@ -23,6 +23,9 @@ pub enum Job {
 pub struct ClapSpaceParams {
     #[persist = "editor-state-2"]
     editor_state: Arc<ViziaState>,
+    /// The window: whether the fine settings are shown, and whether it shows the sub's rows (both set its size).
+    pub more: Arc<AtomicBool>,
+    pub sub_shown: Arc<AtomicBool>,
     #[id = "on"]
     pub on: BoolParam,
     #[id = "job"]
@@ -83,8 +86,18 @@ fn ms(name: &str, default: f32, min: f32, max: f32) -> FloatParam {
 
 impl Default for ClapSpaceParams {
     fn default() -> Self {
+        let more = Arc::new(AtomicBool::new(false));
+        let sub_shown = Arc::new(AtomicBool::new(false));
+        let (m, sub) = (more.clone(), sub_shown.clone());
         ClapSpaceParams {
-            editor_state: ViziaState::new(|| (760, 680)),
+            editor_state: ViziaState::new(move || match (sub.load(Ordering::Relaxed), m.load(Ordering::Relaxed)) {
+                (false, false) => (380, 440),
+                (false, true) => (380, 750),
+                (true, false) => (380, 262),
+                (true, true) => (380, 362),
+            }),
+            more,
+            sub_shown,
             on: BoolParam::new("On", true),
             job: EnumParam::new("Job", Job::Growls),
             easy: BoolParam::new("Easy", false),
@@ -195,9 +208,28 @@ impl Default for ClapSpace {
 struct Data {
     params: Arc<ClapSpaceParams>,
     status: Arc<Status>,
+    more: bool,
 }
 
-impl Model for Data {}
+enum Msg {
+    More,
+}
+
+impl Model for Data {
+    fn event(&mut self, cx: &mut EventContext, event: &mut Event) {
+        event.map(|e, _| match e {
+            Msg::More => {
+                self.more = !self.more;
+                self.params.more.store(self.more, Ordering::Relaxed);
+                cx.emit(GuiContextEvent::Resize);
+            }
+        });
+    }
+}
+
+fn section(cx: &mut Context, name: &str) {
+    Label::new(cx, name).class("section").height(Pixels(20.0)).top(Pixels(8.0));
+}
 
 fn row<P, FMap>(cx: &mut Context, label: &str, map: FMap)
 where
@@ -205,10 +237,10 @@ where
     FMap: Fn(&Arc<ClapSpaceParams>) -> &P + Copy + 'static,
 {
     HStack::new(cx, |cx| {
-        Label::new(cx, label).width(Pixels(130.0)).child_top(Stretch(1.0)).child_bottom(Stretch(1.0));
+        Label::new(cx, label).class("plabel").width(Pixels(130.0));
         ParamSlider::new(cx, Data::params, map).width(Pixels(200.0));
     })
-    .height(Pixels(32.0))
+    .height(Pixels(28.0))
     .col_between(Pixels(8.0));
 }
 
@@ -239,62 +271,90 @@ impl Plugin for ClapSpace {
         let params = self.params.clone();
         let status = self.status.clone();
         create_vizia_editor(self.params.editor_state.clone(), ViziaTheming::Custom, move |cx, _| {
+            assets::register_noto_sans_regular(cx);
             assets::register_noto_sans_light(cx);
             assets::register_noto_sans_thin(cx);
-            Data { params: params.clone(), status: status.clone() }.build(cx);
-            HStack::new(cx, |cx| {
+            let _ = cx.add_stylesheet(include_style!("src/theme.css"));
+            Data { params: params.clone(), status: status.clone(), more: params.more.load(Ordering::Relaxed) }.build(cx);
             VStack::new(cx, |cx| {
-                Label::new(cx, "Clap Space")
-                    .font_family(vec![FamilyOwned::Name(String::from(assets::NOTO_SANS))])
-                    .font_weight(FontWeightKeyword::Thin)
-                    .font_size(28.0)
-                    .height(Pixels(44.0));
-                Label::new(cx, "Put the clap on the sidechain.").height(Pixels(26.0));
+                Label::new(cx, "Clap Space").class("title").height(Pixels(34.0));
+                Label::new(cx, "Makes room for the hit on its sidechain").class("sub").height(Pixels(22.0));
                 row(cx, "On", |p| &p.on);
                 row(cx, "Job", |p| &p.job);
-                Label::new(cx, "MAIN (growls, when Easy is on)").height(Pixels(26.0)).top(Pixels(8.0));
-                row(cx, "Easy", |p| &p.easy);
-                row(cx, "Duck", |p| &p.amount);
-                row(cx, "Back by", |p| &p.length);
-                Label::new(cx, "FINE: trigger").height(Pixels(26.0)).top(Pixels(14.0));
-                row(cx, "Trigger within", |p| &p.thr);
-                row(cx, "Down before clap", |p| &p.before);
-                Label::new(cx, "FINE: growls (used when Easy is off)").height(Pixels(26.0)).top(Pixels(8.0));
-                row(cx, "Duck by", |p| &p.depth);
-                row(cx, "Back at", |p| &p.back);
-                row(cx, "Then softer by", |p| &p.soft1);
-                row(cx, "until", |p| &p.soft1_to);
-                row(cx, "then softer by", |p| &p.soft2);
-                row(cx, "until", |p| &p.soft2_to);
-                row(cx, "Above", |p| &p.split);
-            })
-            .width(Pixels(360.0));
-            VStack::new(cx, |cx| {
-                Label::new(cx, "Sub (when Job is Sub)").height(Pixels(26.0)).top(Pixels(78.0));
-                row(cx, "Down until", |p| &p.sub_hold);
-                row(cx, "Full at", |p| &p.sub_back);
-                Label::new(cx, "DIP BEFORE THE HIT (growls; key = drums bus)").height(Pixels(26.0)).top(Pixels(8.0));
-                row(cx, "Dip before the hit", |p| &p.pre);
-                row(cx, "Under the hit by", |p| &p.pre_margin);
-                row(cx, "Under the click by", |p| &p.pre_click);
-                row(cx, "Dip at most", |p| &p.pre_cap);
-                Label::new(
-                    cx,
-                    Data::status.map(|s| {
-                        format!(
-                            "claps seen {}    gain now {:+.1} dB    dip now {:+.1} dB",
-                            s.claps.load(Ordering::Relaxed),
-                            s.gain_tenths.load(Ordering::Relaxed) as f32 / 10.0,
-                            s.pre_tenths.load(Ordering::Relaxed) as f32 / 10.0
-                        )
-                    }),
-                )
+                // only the rows the chosen job uses
+                Binding::new(cx, Data::params.map(|p| p.job.value() == Job::Sub), |cx, is_sub| {
+                    let is_sub = is_sub.get(cx);
+                    let params = Data::params.get(cx);
+                    if params.sub_shown.swap(is_sub, Ordering::Relaxed) != is_sub {
+                        cx.emit(GuiContextEvent::Resize);
+                    }
+                    VStack::new(cx, |cx| {
+                    if is_sub {
+                        section(cx, "SUB: OUT AT THE HIT");
+                        row(cx, "Down until", |p| &p.sub_hold);
+                        row(cx, "Full again at", |p| &p.sub_back);
+                    } else {
+                        section(cx, "DUCK AFTER THE HIT");
+                        row(cx, "Easy (two knobs)", |p| &p.easy);
+                        row(cx, "Duck", |p| &p.amount);
+                        row(cx, "Back by", |p| &p.length);
+                        section(cx, "DIP BEFORE THE HIT");
+                        row(cx, "Dip", |p| &p.pre);
+                        row(cx, "Under the hit by", |p| &p.pre_margin);
+                        row(cx, "Under the click by", |p| &p.pre_click);
+                        row(cx, "Dip at most", |p| &p.pre_cap);
+                    }
+                    })
+                    .height(Auto);
+                });
+                HStack::new(cx, |cx| {
+                    Button::new(cx, |cx| cx.emit(Msg::More), |cx| Label::new(cx, Data::more.map(|m| if *m { "Less" } else { "More settings" })));
+                    Label::new(
+                        cx,
+                        Data::status.map(|s| {
+                            format!(
+                                "hits {}   duck {:+.1} dB   dip {:+.1} dB",
+                                s.claps.load(Ordering::Relaxed),
+                                s.gain_tenths.load(Ordering::Relaxed) as f32 / 10.0,
+                                s.pre_tenths.load(Ordering::Relaxed) as f32 / 10.0
+                            )
+                        }),
+                    )
+                    .class("sub")
+                    .top(Pixels(5.0));
+                })
                 .height(Pixels(30.0))
-                .top(Pixels(8.0));
+                .top(Pixels(10.0))
+                .col_between(Pixels(10.0));
+                Binding::new(cx, Data::more, |cx, more| {
+                    if more.get(cx) {
+                        VStack::new(cx, |cx| {
+                        section(cx, "TRIGGER");
+                        row(cx, "Trigger within", |p| &p.thr);
+                        row(cx, "Down before the hit", |p| &p.before);
+                        Binding::new(cx, Data::params.map(|p| p.job.value() == Job::Sub), |cx, is_sub| {
+                            if !is_sub.get(cx) {
+                                VStack::new(cx, |cx| {
+                                section(cx, "DUCK, FINE (WHEN EASY IS OFF)");
+                                row(cx, "Duck by", |p| &p.depth);
+                                row(cx, "Back at", |p| &p.back);
+                                row(cx, "Then softer by", |p| &p.soft1);
+                                row(cx, "until", |p| &p.soft1_to);
+                                row(cx, "then softer by", |p| &p.soft2);
+                                row(cx, "until", |p| &p.soft2_to);
+                                row(cx, "Above", |p| &p.split);
+                                })
+                                .height(Auto);
+                            }
+                        });
+                        })
+                        .height(Auto);
+                    }
+                });
             })
-            .width(Pixels(360.0));
-            })
-            .child_left(Pixels(20.0))
+            .class("root")
+            .child_left(Pixels(16.0))
+            .child_right(Pixels(16.0))
             .child_top(Pixels(10.0));
         })
     }

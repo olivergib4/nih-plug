@@ -17,7 +17,7 @@ use nih_plug_vizia::vizia::vg;
 use nih_plug_vizia::widgets::*;
 use nih_plug_vizia::{assets, create_vizia_editor, ViziaState, ViziaTheming};
 use std::num::NonZeroU32;
-use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -103,6 +103,8 @@ pub struct BudgetParams {
     // a new key: the window grew, and a size saved by the older version would cut it off
     #[persist = "editor-state-3"]
     editor_state: Arc<ViziaState>,
+    /// The window: whether the setup rows are shown (sets its size).
+    pub more: Arc<AtomicBool>,
     #[id = "bus"]
     pub bus: EnumParam<Bus>,
     #[id = "thr"]
@@ -143,8 +145,11 @@ fn db(name: &str, default: f32, min: f32, max: f32) -> FloatParam {
 
 impl Default for BudgetParams {
     fn default() -> Self {
+        let more = Arc::new(AtomicBool::new(false));
+        let m = more.clone();
         BudgetParams {
-            editor_state: ViziaState::new(|| (760, 746)),
+            editor_state: ViziaState::new(move || if m.load(Ordering::Relaxed) { (760, 690) } else { (760, 516) }),
+            more,
             bus: EnumParam::new("This is", Bus::Drums),
             thr: db("Trigger within", 12.0, 3.0, 40.0),
             trim: db("Level change after this", 0.0, -24.0, 24.0),
@@ -320,15 +325,22 @@ struct Data {
     rows: Vec<RowView>,
     clap: String,
     tick: u64,
+    more: bool,
 }
 
 enum Msg {
     Tick,
+    More,
 }
 
 impl Model for Data {
-    fn event(&mut self, _cx: &mut EventContext, event: &mut Event) {
+    fn event(&mut self, cx: &mut EventContext, event: &mut Event) {
         event.map(|e, _| match e {
+            Msg::More => {
+                self.more = !self.more;
+                self.params.more.store(self.more, Ordering::Relaxed);
+                cx.emit(GuiContextEvent::Resize);
+            }
             Msg::Tick => {
                 self.tick = self.tick.wrapping_add(1);
                 // ten updates a second are plenty for numbers that change once per clap
@@ -394,10 +406,10 @@ where
     FMap: Fn(&Arc<BudgetParams>) -> &P + Copy + 'static,
 {
     HStack::new(cx, |cx| {
-        Label::new(cx, label).width(Pixels(190.0)).child_top(Stretch(1.0)).child_bottom(Stretch(1.0));
+        Label::new(cx, label).class("plabel").width(Pixels(190.0));
         ParamSlider::new(cx, Data::params, map).width(Pixels(170.0));
     })
-    .height(Pixels(30.0))
+    .height(Pixels(28.0))
     .col_between(Pixels(8.0));
 }
 
@@ -405,7 +417,7 @@ where
 fn line(cx: &mut Context, index: usize, label: &str, map: fn(&Arc<BudgetParams>) -> &FloatParam) {
     HStack::new(cx, |cx| {
         Lamp::new(cx, index).width(Pixels(14.0)).height(Pixels(14.0)).top(Pixels(8.0));
-        Label::new(cx, label).width(Pixels(200.0)).child_top(Stretch(1.0)).child_bottom(Stretch(1.0));
+        Label::new(cx, label).class("plabel").width(Pixels(200.0));
         Label::new(cx, Data::rows.map(move |r| r.get(index).map(|x| x.now.clone()).unwrap_or_default()))
             .width(Pixels(150.0))
             .child_top(Stretch(1.0))
@@ -448,9 +460,11 @@ impl Plugin for Budget {
         let status = self.status.clone();
         let state_for_ticker = self.params.editor_state.clone();
         create_vizia_editor(self.params.editor_state.clone(), ViziaTheming::Custom, move |cx, _| {
+            assets::register_noto_sans_regular(cx);
             assets::register_noto_sans_light(cx);
             assets::register_noto_sans_thin(cx);
-            Data { params: params.clone(), status: status.clone(), rows: rows(&params), clap: String::new(), tick: 0 }.build(cx);
+            let _ = cx.add_stylesheet(include_style!("src/theme.css"));
+            Data { params: params.clone(), status: status.clone(), rows: rows(&params), clap: String::new(), tick: 0, more: params.more.load(Ordering::Relaxed) }.build(cx);
 
             // the readings change without anybody touching the window, so it refreshes itself
             let state = state_for_ticker.clone();
@@ -465,16 +479,12 @@ impl Plugin for Budget {
             });
 
             VStack::new(cx, |cx| {
-                Label::new(cx, "Budget")
-                    .font_family(vec![FamilyOwned::Name(String::from(assets::NOTO_SANS))])
-                    .font_weight(FontWeightKeyword::Thin)
-                    .font_size(28.0)
-                    .height(Pixels(40.0));
+                Label::new(cx, "Budget").class("title").height(Pixels(34.0));
                 // everything together, readable from across the room
                 HStack::new(cx, |cx| {
                     Lamp::new(cx, R_ALL).width(Pixels(22.0)).height(Pixels(22.0)).top(Pixels(6.0));
                     Label::new(cx, Data::rows.map(|r| r.get(R_ALL).map(|x| x.now.clone()).unwrap_or_default()))
-                        .font_size(18.0)
+                        .class("big")
                         .width(Pixels(700.0))
                         .child_top(Stretch(1.0))
                         .child_bottom(Stretch(1.0));
@@ -484,36 +494,44 @@ impl Plugin for Budget {
                 HStack::new(cx, |cx| {
                     Label::new(cx, "").width(Pixels(14.0));
                     Label::new(cx, "").width(Pixels(200.0));
-                    Label::new(cx, "now").width(Pixels(150.0));
-                    Label::new(cx, "limit").width(Pixels(110.0));
-                    Label::new(cx, "left").width(Pixels(210.0));
+                    Label::new(cx, "now").class("sub").width(Pixels(150.0));
+                    Label::new(cx, "limit").class("sub").width(Pixels(110.0));
+                    Label::new(cx, "left").class("sub").width(Pixels(210.0));
                 })
                 .height(Pixels(22.0))
                 .top(Pixels(6.0))
                 .col_between(Pixels(8.0));
-                Label::new(cx, "Clap against the growls (400 Hz to 2.5 kHz)").height(Pixels(22.0)).top(Pixels(4.0));
+                Label::new(cx, "CLAP OVER THE GROWLS").class("section").height(Pixels(22.0)).top(Pixels(4.0));
                 line(cx, R_MARGIN, "clap above the growls", |p| &p.margin);
-                Label::new(cx, "Growls (above 150 Hz, loudest moment)").height(Pixels(22.0)).top(Pixels(4.0));
+                Label::new(cx, "GROWLS").class("section").height(Pixels(22.0)).top(Pixels(4.0));
                 line(cx, R_G_AFTER, "right after the clap", |p| &p.g_after);
                 line(cx, R_G_REST, "rest of the bar", |p| &p.g_rest);
                 line(cx, R_G_BEFORE, "just before the clap", |p| &p.g_before);
-                Label::new(cx, "Sub").height(Pixels(22.0)).top(Pixels(4.0));
+                Label::new(cx, "SUB").class("section").height(Pixels(22.0)).top(Pixels(4.0));
                 line(cx, R_S_UNDER, "under the clap", |p| &p.s_under);
                 line(cx, R_S_REST, "rest of the bar", |p| &p.s_rest);
                 line(cx, R_K_UNDER, "down while the kick sounds", |p| &p.k_under);
-                Label::new(cx, "Clap width").height(Pixels(22.0)).top(Pixels(4.0));
+                Label::new(cx, "CLAP WIDTH").class("section").height(Pixels(22.0)).top(Pixels(4.0));
                 line(cx, R_MONO, "clap body lost in mono", |p| &p.mono_max);
 
-                Label::new(cx, "Setup: one copy last on the drums, one on the growl + sub bus after its clip,").height(Pixels(20.0)).top(Pixels(12.0));
-                Label::new(cx, "the clap on the sidechain of both. A third copy on the sub track with the kick on its").height(Pixels(20.0));
-                Label::new(cx, "sidechain fills the kick row. Any copy shows the whole table.").height(Pixels(22.0));
-                setting(cx, "This is", |p| &p.bus);
-                setting(cx, "Trigger within", |p| &p.thr);
-                setting(cx, "Level change after this", |p| &p.trim);
-                setting(cx, "Then clipped at full scale", |p| &p.clip_after);
-                Label::new(cx, Data::clap).height(Pixels(26.0)).top(Pixels(4.0));
+                Button::new(cx, |cx| cx.emit(Msg::More), |cx| Label::new(cx, Data::more.map(|m| if *m { "Less" } else { "Setup" }))).top(Pixels(10.0)).width(Pixels(90.0));
+                Binding::new(cx, Data::more, |cx, more| {
+                    if more.get(cx) {
+                        VStack::new(cx, |cx| {
+                            Label::new(cx, "Copies: drums and growl + sub bus (clap on the sidechain), sub track (kick on the sidechain)").class("sub").height(Pixels(22.0)).top(Pixels(6.0));
+                            setting(cx, "This is", |p| &p.bus);
+                            setting(cx, "Trigger within", |p| &p.thr);
+                            setting(cx, "Level change after this", |p| &p.trim);
+                            setting(cx, "Then clipped at full scale", |p| &p.clip_after);
+                            Label::new(cx, Data::clap).class("sub").height(Pixels(24.0)).top(Pixels(4.0));
+                        })
+                        .height(Auto);
+                    }
+                });
             })
-            .child_left(Pixels(20.0))
+            .class("root")
+            .child_left(Pixels(16.0))
+            .child_right(Pixels(16.0))
             .child_top(Pixels(10.0));
         })
     }

@@ -146,7 +146,7 @@ static CAUSE: [AtomicU32; COLS] = [NO_CAUSE; COLS];
 /// the line about the ceiling, and the two about what a dB on the growls or the sub buys.
 fn weigh() -> Vec<String> {
     if !GROWLS.seen() && !SUB.seen() && !DRUMS.seen() {
-        return vec![String::from("Ceiling: waiting for the song to play"), String::new(), String::new()];
+        return vec![String::from("Ceiling: waiting for the song to play"), String::from("Play the drop to see what a move is worth"), String::new()];
     }
     // a copy hears its bus before the track's fader and before whatever the growl + sub bus does to it.
     // The Bus copy hears both after all that: the growls' level change is read off the rows only they
@@ -194,30 +194,25 @@ fn weigh() -> Vec<String> {
         }
     }
     let ceiling = if n == 0 {
-        String::from("Ceiling: the drums hold the mix at the ceiling everywhere")
+        String::from("Ceiling: the drums hold the mix at it all the way through")
     } else if !MASTER.seen() {
-        format!("Ceiling: between the drum hits the buses add up to over the ceiling {:.0}% of the time", 100.0 * said / n as f32)
+        format!("Ceiling: between drum hits the buses add up to over it {:.0}% of the time", 100.0 * said / n as f32)
     } else {
         let (real, said) = (100.0 * real / n as f32, 100.0 * said / n as f32);
-        let check = if (real - said).abs() > 8.0 {
-            String::from(" They disagree: something reaches the master without a copy on it")
-        } else if BUS.seen() {
-            format!(" Growls reach the bus {growl_db:+.1} dB, sub {sub_db:+.1} dB")
-        } else {
-            String::new()
-        };
-        format!("Ceiling: between drum hits the mix is at the ceiling {real:.0}% of the time (from the buses: {said:.0}%).{check}")
+        let check = if (real - said).abs() > 8.0 { format!(" (the buses say {said:.0}%: something reaches the master without a copy)") } else { String::new() };
+        format!("Ceiling: the mix is at it {real:.0}% of the time between drum hits{check}")
     };
+    let arrive = if BUS.seen() { format!("After their copies the growls reach the bus {growl_db:+.1} dB, the sub {sub_db:+.1} dB") } else { String::new() };
     if !w.known {
-        return vec![ceiling, String::from("More growl: no growls heard yet"), String::new()];
+        return vec![ceiling, String::from("No growls heard yet"), arrive];
     }
     vec![
         ceiling,
         format!(
-            "More growl: growls 1 dB up are heard about {:.1} dB louder (the master eats the rest). Sub 1 dB down gives them about {:.1} dB",
-            w.growl_for_growl_up, w.growl_for_sub_down
+            "Growls +1 dB: heard {:+.1} dB.    Sub -1 dB: growls {:+.1} dB.    Sub +1 dB: growls {:+.1} dB",
+            w.growl_for_growl_up, w.growl_for_sub_down, w.growl_for_sub_up
         ),
-        format!("More sub: sub 1 dB up costs the growls about {:.1} dB.", -w.growl_for_sub_up),
+        arrive,
     ]
 }
 
@@ -355,6 +350,8 @@ impl Bars {
 pub struct MixBoxParams {
     #[persist = "editor-state-4"]
     editor_state: Arc<ViziaState>,
+    /// The window: whether the details are shown (sets its size).
+    pub more: Arc<AtomicBool>,
     #[id = "role"]
     pub role: EnumParam<Role>,
     #[id = "view"]
@@ -424,8 +421,11 @@ impl Default for MixBoxParams {
                 .with_step_size(0.5)
                 .with_value_to_string(formatters::v2s_f32_rounded(1))
         };
+        let more = Arc::new(AtomicBool::new(false));
+        let m = more.clone();
         MixBoxParams {
-            editor_state: ViziaState::new(|| (1050, 1200)),
+            editor_state: ViziaState::new(move || if m.load(Ordering::Relaxed) { (900, 1112) } else { (900, 480) }),
+            more,
             role: EnumParam::new("This is", Role::Drums),
             view: EnumParam::new("Show", Show::Whole),
             margin: db("Drums ahead at the hit", 10.0),
@@ -780,7 +780,7 @@ fn lines(p: &MixBoxParams, weighed: &[String]) -> [String; 12] {
             None => String::new(),
         };
         format!(
-            "Under the mouse ({}, beat {} + {}/12): drums {}, growls {}, sub {}, other {} dB.{master}{against}",
+            "Here ({}, beat {} + {}/12): drums {}, growls {}, sub {}, other {} dB.{master}{against}",
             ROW_NAMES[row],
             col / 12 + 1,
             col % 12,
@@ -790,7 +790,7 @@ fn lines(p: &MixBoxParams, weighed: &[String]) -> [String; 12] {
             level(pic.o[hover])
         )
     } else {
-        String::from("Under the mouse: point at a spot in the box to read it")
+        String::from("Point at a spot in the box to read it")
     };
     let depth = f32::from_bits(GIVE_DEPTH.load(Ordering::Relaxed));
     let who = match GIVE_ROLE.load(Ordering::Relaxed) {
@@ -814,9 +814,8 @@ fn lines(p: &MixBoxParams, weighed: &[String]) -> [String; 12] {
         )
     };
     let part = |i: usize| weighed.get(i).cloned().unwrap_or_default();
-    let clap = if part(2).is_empty() { "" } else { " More clap space: raise \"Under the hit by\" on the pre-hit dip" };
     let reference_line = match gap(view) {
-        None => String::from("Against the reference: none held. On the reference track's copy, play the reference's drop, then press Hold reference"),
+        None => String::from("Reference: none held (play the reference's drop, then press Hold reference on its copy)"),
         Some((_, mine, theirs)) => {
             let (all_m, all_r): (f32, f32) = (mine.iter().sum(), theirs.iter().sum());
             let (mut under_row, mut over_row) = ((0usize, 0.0f32), (0usize, 0.0f32));
@@ -833,12 +832,13 @@ fn lines(p: &MixBoxParams, weighed: &[String]) -> [String; 12] {
                     }
                 }
             }
-            let under = if under_row.1 < -0.05 { format!(" Furthest under: {} by {:.1} dB.", ROW_NAMES[under_row.0], -under_row.1) } else { String::from(" Under it in no row.") };
-            let over = if over_row.1 > 0.05 { format!(" Furthest over: {} by {:.1} dB", ROW_NAMES[over_row.0], over_row.1) } else { String::new() };
-            format!("Against the reference, each at its own level: the whole mix is {:+.1} dB.{under}{over}", to_db(all_m.max(1e-9)) - to_db(all_r.max(1e-9)))
+            let under = if under_row.1 < -0.05 { format!("    Furthest under: {} {:.1} dB.", ROW_NAMES[under_row.0], -under_row.1) } else { String::from("    Under it in no row.") };
+            let over = if over_row.1 > 0.05 { format!("    Furthest over: {} {:.1} dB", ROW_NAMES[over_row.0], over_row.1) } else { String::new() };
+            format!("Reference: whole mix {:+.1} dB.{under}{over}", to_db(all_m.max(1e-9)) - to_db(all_r.max(1e-9)))
         }
     };
-    [hit, run, lost_line, timing, part(0), part(1), format!("{}{clap}", part(2)), reference_line, under, rule, carving, seen]
+    // the first four are always shown, the rest only with Details
+    [part(0), part(1), reference_line, under, hit, run, lost_line, timing, part(2), rule, carving, seen]
 }
 
 #[derive(Lens)]
@@ -854,15 +854,23 @@ struct Data {
     weighed: Vec<String>,
     /// Where "Hold the box" stood at the last look: a change sets it for every copy.
     freeze_seen: bool,
+    /// Whether the details are shown.
+    more: bool,
 }
 
 enum Msg {
     Tick,
+    More,
 }
 
 impl Model for Data {
-    fn event(&mut self, _cx: &mut EventContext, event: &mut Event) {
+    fn event(&mut self, cx: &mut EventContext, event: &mut Event) {
         event.map(|e, _| match e {
+            Msg::More => {
+                self.more = !self.more;
+                self.params.more.store(self.more, Ordering::Relaxed);
+                cx.emit(GuiContextEvent::Resize);
+            }
             Msg::Tick => {
                 self.tick = self.tick.wrapping_add(1);
                 // the "clear cuts" switches also work while nothing plays (the audio side only looks
@@ -1185,7 +1193,7 @@ fn labelled_box(cx: &mut Context, reference: bool) {
     HStack::new(cx, |cx| {
         VStack::new(cx, |cx| {
             for row in (0..BANDS).rev() {
-                Label::new(cx, ROW_NAMES[row]).height(Pixels(ROW_H)).width(Pixels(LABEL_W)).child_top(Stretch(1.0)).child_bottom(Stretch(1.0));
+                Label::new(cx, ROW_NAMES[row]).class("sub").height(Pixels(ROW_H)).width(Pixels(LABEL_W)).child_top(Stretch(1.0)).child_bottom(Stretch(1.0));
             }
         })
         .width(Pixels(LABEL_W))
@@ -1202,12 +1210,31 @@ where
     FMap: Fn(&Arc<MixBoxParams>) -> &P + Copy + 'static,
 {
     HStack::new(cx, |cx| {
-        Label::new(cx, label).width(Pixels(190.0)).child_top(Stretch(1.0)).child_bottom(Stretch(1.0));
+        Label::new(cx, label).class("plabel").width(Pixels(190.0));
         ParamSlider::new(cx, Data::params, map).width(Pixels(170.0));
     })
     .height(Pixels(30.0))
     .width(Pixels(380.0))
     .col_between(Pixels(8.0));
+}
+
+/// A setting with a short name in front, for the row of main controls.
+fn pick<P, FMap>(cx: &mut Context, label: &str, label_w: f32, slider_w: f32, map: FMap)
+where
+    P: Param + 'static,
+    FMap: Fn(&Arc<MixBoxParams>) -> &P + Copy + 'static,
+{
+    HStack::new(cx, |cx| {
+        Label::new(cx, label).class("plabel").width(Pixels(label_w));
+        ParamSlider::new(cx, Data::params, map).width(Pixels(slider_w));
+    })
+    .height(Pixels(30.0))
+    .width(Pixels(label_w + slider_w + 6.0))
+    .col_between(Pixels(6.0));
+}
+
+fn section(cx: &mut Context, name: &str) {
+    Label::new(cx, name).class("section").height(Pixels(20.0)).top(Pixels(8.0));
 }
 
 impl Plugin for MixBox {
@@ -1238,12 +1265,13 @@ impl Plugin for MixBox {
         let state_for_ticker = self.params.editor_state.clone();
         create_vizia_editor(self.params.editor_state.clone(), ViziaTheming::Custom, move |cx, _| {
             assets::register_noto_sans_regular(cx);
+            let _ = cx.add_stylesheet(include_style!("src/theme.css"));
             if params.freeze.value() {
                 FROZEN.store(true, Ordering::Relaxed);
             }
             assets::register_noto_sans_light(cx);
             assets::register_noto_sans_thin(cx);
-            Data { params: params.clone(), lines: lines(&params, &[]).to_vec(), tick: 0, weighed: Vec::new(), freeze_seen: params.freeze.value(), clear_seen: [params.clear_g.value(), params.clear_s.value()], bars_seen: params.bars.value().count() }.build(cx);
+            Data { params: params.clone(), lines: lines(&params, &[]).to_vec(), tick: 0, weighed: Vec::new(), freeze_seen: params.freeze.value(), more: params.more.load(Ordering::Relaxed), clear_seen: [params.clear_g.value(), params.clear_s.value()], bars_seen: params.bars.value().count() }.build(cx);
 
             // the boxes change without anybody touching the window, so it refreshes itself
             let state = state_for_ticker.clone();
@@ -1258,84 +1286,88 @@ impl Plugin for MixBox {
             });
 
             VStack::new(cx, |cx| {
-                Label::new(cx, "Mix Box")
-                    .font_family(vec![FamilyOwned::Name(String::from(assets::NOTO_SANS))])
-                    .font_weight(FontWeightKeyword::Thin)
-                    .font_size(28.0)
-                    .height(Pixels(40.0));
-                Label::new(cx, "One bar. Stack: every spot is filled as far as the master lets it through, split into blue drums, green sub, orange growl, violet other.").height(Pixels(22.0));
-                Label::new(cx, "Red on top: what the master throws away there. White frame: in the drums' way at the hit. Amber frame: in the way just before it.").height(Pixels(22.0));
-                Label::new(cx, "Strip along the top: who holds the mix against the ceiling at that moment (brighter = more of the time). That is the bus to move.").height(Pixels(22.0));
-                Label::new(cx, "Draw set to Gap: green where the finished mix is over the reference, red where it is under (full colour at 9 dB).").height(Pixels(24.0));
+                HStack::new(cx, |cx| {
+                    Label::new(cx, "Mix Box").class("title").width(Pixels(110.0));
+                    Label::new(cx, "blue drums  ·  green sub  ·  orange growl  ·  violet other  ·  red: the master throws it away  ·  top strip: who holds the ceiling")
+                        .class("sub")
+                        .top(Pixels(11.0));
+                })
+                .height(Pixels(36.0));
                 labelled_box(cx, false);
                 HStack::new(cx, |cx| {
                     Label::new(cx, "").width(Pixels(LABEL_W + 6.0));
                     for beat in ["beat 1", "beat 2", "beat 3", "beat 4"] {
-                        Label::new(cx, beat).width(Pixels(BOX_W / 4.0));
+                        Label::new(cx, beat).class("sub").width(Pixels(BOX_W / 4.0));
                     }
                 })
                 .height(Pixels(20.0));
-                for i in 0..12 {
-                    Label::new(cx, Data::lines.map(move |l| l.get(i).cloned().unwrap_or_default())).height(Pixels(22.0)).width(Pixels(1010.0));
+                for i in 0..4 {
+                    Label::new(cx, Data::lines.map(move |l| l.get(i).cloned().unwrap_or_default())).class("read").height(Pixels(24.0)).width(Pixels(860.0));
                 }
-                Label::new(cx, "Reference (a copy set to Reference on a reference track; play it once, then hold)").height(Pixels(24.0)).top(Pixels(8.0));
-                labelled_box(cx, true);
                 HStack::new(cx, |cx| {
-                    setting(cx, "This is", |p| &p.role);
-                    setting(cx, "Show", |p| &p.view);
+                    pick(cx, "This is", 50.0, 190.0, |p| &p.role);
+                    pick(cx, "Draw", 36.0, 190.0, |p| &p.look);
+                    pick(cx, "Show", 38.0, 100.0, |p| &p.view);
+                    ParamButton::new(cx, Data::params, |p| &p.freeze).with_label("Hold the box").width(Pixels(110.0)).top(Pixels(3.0));
+                    Button::new(cx, |cx| cx.emit(Msg::More), |cx| Label::new(cx, Data::more.map(|m| if *m { "Less" } else { "Details" }))).top(Pixels(3.0)).width(Pixels(80.0));
                 })
                 .height(Pixels(30.0))
-                .top(Pixels(10.0))
-                .col_between(Pixels(20.0));
-                HStack::new(cx, |cx| {
-                    setting(cx, "Drums ahead at the hit", |p| &p.margin);
-                    setting(cx, "Drums ahead in the run-up", |p| &p.runup);
-                })
-                .height(Pixels(30.0))
-                .col_between(Pixels(20.0));
-                HStack::new(cx, |cx| {
-                    setting(cx, "Move the picture (half beats)", |p| &p.nudge);
-                })
-                .height(Pixels(30.0));
-                HStack::new(cx, |cx| {
-                    setting(cx, "Draw", |p| &p.look);
-                    setting(cx, "Give way to the sidechain by", |p| &p.give);
-                })
-                .height(Pixels(30.0))
-                .col_between(Pixels(20.0));
-                HStack::new(cx, |cx| {
-                    setting(cx, "Carve", |p| &p.carve);
-                    setting(cx, "Cut per click", |p| &p.cut_step);
-                })
-                .height(Pixels(30.0))
-                .col_between(Pixels(20.0));
-                HStack::new(cx, |cx| {
-                    setting(cx, "Cuts repeat every", |p| &p.bars);
-                    ParamButton::new(cx, Data::params, |p| &p.cuts_on).with_label("Cuts on (this copy)").width(Pixels(180.0));
-                    ParamButton::new(cx, Data::params, |p| &p.freeze).with_label("Hold the box").width(Pixels(160.0));
-                })
-                .height(Pixels(30.0))
-                .col_between(Pixels(20.0));
-                HStack::new(cx, |cx| {
-                    ParamButton::new(cx, Data::params, |p| &p.clear_g).with_label("Clear growl cuts").width(Pixels(180.0));
-                    ParamButton::new(cx, Data::params, |p| &p.clear_s).with_label("Clear sub cuts").width(Pixels(180.0));
-                })
-                .height(Pixels(30.0))
-                .top(Pixels(4.0))
-                .col_between(Pixels(20.0));
-                HStack::new(cx, |cx| {
-                    ParamButton::new(cx, Data::params, |p| &p.hold).with_label("Hold reference").width(Pixels(180.0));
-                    ParamButton::new(cx, Data::params, |p| &p.clear).with_label("Clear all boxes").width(Pixels(180.0));
-                    ParamButton::new(cx, Data::params, |p| &p.snap).with_label("Kick on beat 1").width(Pixels(160.0));
-                    ParamButton::new(cx, Data::params, |p| &p.ceil).with_label("After the master ceiling").width(Pixels(210.0));
-                })
-                .height(Pixels(30.0))
-                .top(Pixels(4.0))
-                .col_between(Pixels(20.0));
+                .top(Pixels(8.0))
+                .col_between(Pixels(14.0));
+                Binding::new(cx, Data::more, |cx, more| {
+                    if more.get(cx) {
+                        VStack::new(cx, |cx| {
+                            section(cx, "MORE READINGS");
+                            for i in 4..12 {
+                                Label::new(cx, Data::lines.map(move |l| l.get(i).cloned().unwrap_or_default())).class("sub").height(Pixels(20.0)).width(Pixels(860.0));
+                            }
+                            section(cx, "REFERENCE (GAP VIEW: GREEN = MIX OVER IT, RED = UNDER, FULL COLOUR AT 9 DB)");
+                            labelled_box(cx, true);
+                            section(cx, "SETTINGS");
+                            HStack::new(cx, |cx| {
+                                setting(cx, "Drums ahead at the hit", |p| &p.margin);
+                                setting(cx, "Drums ahead in the run-up", |p| &p.runup);
+                            })
+                            .height(Pixels(30.0))
+                            .col_between(Pixels(20.0));
+                            HStack::new(cx, |cx| {
+                                setting(cx, "Give way to the sidechain by", |p| &p.give);
+                                setting(cx, "Move the picture (half beats)", |p| &p.nudge);
+                            })
+                            .height(Pixels(30.0))
+                            .col_between(Pixels(20.0));
+                            HStack::new(cx, |cx| {
+                                setting(cx, "Carve", |p| &p.carve);
+                                setting(cx, "Cut per click", |p| &p.cut_step);
+                            })
+                            .height(Pixels(30.0))
+                            .col_between(Pixels(20.0));
+                            HStack::new(cx, |cx| {
+                                setting(cx, "Cuts repeat every", |p| &p.bars);
+                                ParamButton::new(cx, Data::params, |p| &p.cuts_on).with_label("Cuts on (this copy)").width(Pixels(170.0)).top(Pixels(3.0));
+                                ParamButton::new(cx, Data::params, |p| &p.hold).with_label("Hold reference").width(Pixels(150.0)).top(Pixels(3.0));
+                            })
+                            .height(Pixels(30.0))
+                            .col_between(Pixels(20.0));
+                            HStack::new(cx, |cx| {
+                                ParamButton::new(cx, Data::params, |p| &p.clear_g).with_label("Clear growl cuts").width(Pixels(150.0));
+                                ParamButton::new(cx, Data::params, |p| &p.clear_s).with_label("Clear sub cuts").width(Pixels(150.0));
+                                ParamButton::new(cx, Data::params, |p| &p.clear).with_label("Clear all boxes").width(Pixels(150.0));
+                                ParamButton::new(cx, Data::params, |p| &p.snap).with_label("Kick on beat 1").width(Pixels(150.0));
+                                ParamButton::new(cx, Data::params, |p| &p.ceil).with_label("After the ceiling").width(Pixels(150.0));
+                            })
+                            .height(Pixels(30.0))
+                            .top(Pixels(4.0))
+                            .col_between(Pixels(14.0));
+                        })
+                        .height(Auto);
+                    }
+                });
             })
-            .child_left(Pixels(20.0))
-            .child_top(Pixels(10.0))
-            .color(Color::rgb(24, 24, 24));
+            .class("root")
+            .child_left(Pixels(14.0))
+            .child_right(Pixels(14.0))
+            .child_top(Pixels(8.0));
         })
     }
 

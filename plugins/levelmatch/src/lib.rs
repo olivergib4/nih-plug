@@ -51,7 +51,7 @@ pub struct LevelMatchParams {
 impl Default for LevelMatchParams {
     fn default() -> Self {
         LevelMatchParams {
-            editor_state: ViziaState::new(|| (440, 330)),
+            editor_state: ViziaState::new(|| (400, 268)),
             role: EnumParam::new("This is", Role::Growls),
             target: FloatParam::new("Target", -12.0, FloatRange::Linear { min: -40.0, max: 0.0 })
                 .with_unit(" dB")
@@ -156,10 +156,10 @@ where
     FMap: Fn(&Arc<LevelMatchParams>) -> &P + Copy + 'static,
 {
     HStack::new(cx, |cx| {
-        Label::new(cx, label).width(Pixels(150.0)).child_top(Stretch(1.0)).child_bottom(Stretch(1.0));
+        Label::new(cx, label).class("plabel").width(Pixels(150.0));
         ParamSlider::new(cx, Data::params, map).width(Pixels(200.0));
     })
-    .height(Pixels(30.0))
+    .height(Pixels(28.0))
     .col_between(Pixels(8.0));
 }
 
@@ -189,8 +189,10 @@ impl Plugin for LevelMatch {
         let status = self.status.clone();
         let state_for_ticker = self.params.editor_state.clone();
         create_vizia_editor(self.params.editor_state.clone(), ViziaTheming::Custom, move |cx, _| {
+            assets::register_noto_sans_regular(cx);
             assets::register_noto_sans_light(cx);
             assets::register_noto_sans_thin(cx);
+            let _ = cx.add_stylesheet(include_style!("src/theme.css"));
             let (now, trim) = lines(&params, &status);
             Data { params: params.clone(), status: status.clone(), now, trim, tick: 0 }.build(cx);
 
@@ -207,32 +209,29 @@ impl Plugin for LevelMatch {
             });
 
             VStack::new(cx, |cx| {
-                Label::new(cx, "Level Match")
-                    .font_family(vec![FamilyOwned::Name(String::from(assets::NOTO_SANS))])
-                    .font_weight(FontWeightKeyword::Thin)
-                    .font_size(28.0)
-                    .height(Pixels(40.0));
-                Label::new(cx, Data::now).font_size(22.0).height(Pixels(40.0)).width(Pixels(400.0));
+                Label::new(cx, "Level Match").class("title").height(Pixels(34.0));
+                Label::new(cx, "Play the drop, press Match. The trim then stays put").class("sub").height(Pixels(22.0));
+                Label::new(cx, Data::now).class("big").height(Pixels(36.0)).width(Pixels(360.0));
                 HStack::new(cx, |cx| {
                     ParamButton::new(cx, Data::params, |p| &p.match_now).with_label("Match").width(Pixels(150.0));
-                    Label::new(cx, Data::trim).width(Pixels(220.0)).child_top(Stretch(1.0)).child_bottom(Stretch(1.0));
+                    Label::new(cx, Data::trim).class("plabel").width(Pixels(200.0));
                 })
-                .height(Pixels(34.0))
-                .col_between(Pixels(12.0));
-                Label::new(cx, "Play the drop for a few seconds, then press Match.").height(Pixels(22.0)).top(Pixels(10.0));
-                Label::new(cx, "The trim then stays put until you press it again.").height(Pixels(26.0));
+                .height(Pixels(30.0))
+                .col_between(Pixels(8.0));
                 setting(cx, "This is", |p| &p.role);
                 setting(cx, "Target", |p| &p.target);
                 HStack::new(cx, |cx| {
                     Label::new(cx, "").width(Pixels(150.0));
                     ParamButton::new(cx, Data::params, |p| &p.reset).with_label("Trim back to 0 dB").width(Pixels(200.0));
                 })
-                .height(Pixels(30.0))
-                .top(Pixels(4.0))
+                .height(Pixels(28.0))
                 .col_between(Pixels(8.0));
             })
-            .child_left(Pixels(20.0))
-            .child_top(Pixels(10.0));
+            .class("root")
+            .child_left(Pixels(16.0))
+            .child_right(Pixels(16.0))
+            .child_top(Pixels(10.0))
+            .row_between(Pixels(4.0));
         })
     }
 

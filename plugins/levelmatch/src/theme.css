@@ -1,0 +1,77 @@
+/* One look for the OGII plugins: dark, plain, readable. */
+.root {
+  background-color: #1f2023;
+  color: #e6e4dc;
+}
+label {
+  color: #e6e4dc;
+  font-size: 13;
+}
+.title {
+  font-size: 24;
+  color: #ffffff;
+}
+.sub {
+  font-size: 12;
+  color: #9a9a9a;
+}
+.section {
+  font-size: 11;
+  color: #8fb3d9;
+}
+.read {
+  font-size: 14;
+}
+.big {
+  font-size: 20;
+  color: #ffffff;
+}
+.plabel {
+  font-size: 13;
+  top: 1s;
+  bottom: 1s;
+}
+param-slider {
+  height: 22px;
+  border-color: #4a4b4f;
+  color: #e6e4dc;
+  background-color: #2a2b2e;
+}
+param-slider .fill {
+  background-color: #3d5f86;
+}
+param-slider:active,
+param-slider:hover {
+  background-color: #34353a;
+}
+param-slider .value-entry .caret {
+  background-color: #e6e4dc;
+}
+param-slider .value-entry .selection {
+  background-color: #e6e4dc40;
+}
+param-button {
+  border-color: #4a4b4f;
+  color: #e6e4dc;
+  background-color: #2a2b2e;
+  height: 24px;
+}
+param-button:hover {
+  background-color: #34353a;
+}
+param-button:checked {
+  background-color: #3d5f86;
+}
+button {
+  height: 24px;
+  child-space: 1s;
+  child-left: 10px;
+  child-right: 10px;
+  background-color: #3a3b3f;
+  color: #e6e4dc;
+  border-color: #5a5b5f;
+  border-width: 1px;
+}
+button:hover {
+  background-color: #4a4b50;
+}

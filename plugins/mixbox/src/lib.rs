@@ -222,6 +222,30 @@ fn pattern_bar() -> usize {
     PIC_BAR.load(Ordering::Relaxed).rem_euclid(len) as usize
 }
 
+/// Empties every box (a held reference stays).
+fn clear_boxes() {
+    DRUMS.clear();
+    GROWLS.clear();
+    SUB.clear();
+    OTHER.clear();
+    MASTER.clear();
+    BUS.clear();
+    DRUMS_C.clear();
+    GROWLS_C.clear();
+    SUB_C.clear();
+    OTHER_C.clear();
+    for bus in SPREAD.iter() {
+        for col in bus.iter() {
+            for b in col.iter() {
+                b.store(0, Ordering::Relaxed);
+            }
+        }
+    }
+    if !REFERENCE_HELD.load(Ordering::Relaxed) {
+        REFERENCE.clear();
+    }
+}
+
 fn clear_cuts(k: usize) {
     for bar in CUT[k].iter() {
         for c in bar.iter() {
@@ -817,6 +841,7 @@ fn lines(p: &MixBoxParams, weighed: &[String]) -> [String; 12] {
     };
     let part = |i: usize| weighed.get(i).cloned().unwrap_or_default();
     let reference_line = match gap(view) {
+        None if REFERENCE_HELD.load(Ordering::Relaxed) => String::from("Reference: held. Play the drop to compare"),
         None => String::from("Reference: none held (play the reference's drop, then press Hold reference on its copy)"),
         Some((_, mine, theirs)) => {
             let (all_m, all_r): (f32, f32) = (mine.iter().sum(), theirs.iter().sum());
@@ -863,6 +888,9 @@ struct Data {
 enum Msg {
     Tick,
     More,
+    /// The three "clear" buttons: growl cuts, sub cuts, every box.
+    ClearCuts(usize),
+    ClearBoxes,
 }
 
 impl Model for Data {
@@ -872,6 +900,12 @@ impl Model for Data {
                 self.more = !self.more;
                 self.params.more.store(self.more, Ordering::Relaxed);
             }
+            Msg::ClearCuts(k) => {
+                clear_cuts(*k);
+                LAST_PAINT.store(u32::MAX, Ordering::Relaxed);
+                CUT_REV.fetch_add(1, Ordering::Relaxed);
+            }
+            Msg::ClearBoxes => clear_boxes(),
             Msg::Tick => {
                 self.tick = self.tick.wrapping_add(1);
                 // the "clear cuts" switches also work while nothing plays (the audio side only looks
@@ -1344,9 +1378,9 @@ impl Plugin for MixBox {
                             .height(Pixels(30.0))
                             .col_between(Pixels(20.0));
                             HStack::new(cx, |cx| {
-                                ParamButton::new(cx, Data::params, |p| &p.clear_g).with_label("Clear growl cuts").width(Pixels(150.0));
-                                ParamButton::new(cx, Data::params, |p| &p.clear_s).with_label("Clear sub cuts").width(Pixels(150.0));
-                                ParamButton::new(cx, Data::params, |p| &p.clear).with_label("Clear all boxes").width(Pixels(150.0));
+                                Button::new(cx, |cx| cx.emit(Msg::ClearCuts(0)), |cx| Label::new(cx, "Clear growl cuts")).width(Pixels(150.0));
+                                Button::new(cx, |cx| cx.emit(Msg::ClearCuts(1)), |cx| Label::new(cx, "Clear sub cuts")).width(Pixels(150.0));
+                                Button::new(cx, |cx| cx.emit(Msg::ClearBoxes), |cx| Label::new(cx, "Clear all boxes")).width(Pixels(150.0));
                                 ParamButton::new(cx, Data::params, |p| &p.snap).with_label("Kick on beat 1").width(Pixels(150.0));
                                 ParamButton::new(cx, Data::params, |p| &p.ceil).with_label("After the ceiling").width(Pixels(150.0));
                             })
@@ -1464,26 +1498,7 @@ impl Plugin for MixBox {
         let c = self.params.clear.value();
         if let Some(prev) = self.last_clear {
             if prev != c {
-                DRUMS.clear();
-                GROWLS.clear();
-                SUB.clear();
-                OTHER.clear();
-                MASTER.clear();
-                BUS.clear();
-                DRUMS_C.clear();
-                GROWLS_C.clear();
-                SUB_C.clear();
-                OTHER_C.clear();
-                for bus in SPREAD.iter() {
-                    for col in bus.iter() {
-                        for b in col.iter() {
-                            b.store(0, Ordering::Relaxed);
-                        }
-                    }
-                }
-                if !REFERENCE_HELD.load(Ordering::Relaxed) {
-                    REFERENCE.clear();
-                }
+                clear_boxes();
             }
         }
         self.last_clear = Some(c);
@@ -1643,12 +1658,21 @@ impl Plugin for MixBox {
             let tc = (col as i32 + tally_shift).rem_euclid(FINE as i32) as usize / SUBS;
             if tc != self.tally_col {
                 if self.tally_col < COLS && !frozen {
+                    // each bar counts a quarter: what a move is worth differs from bar to bar (on distructo the
+                    // first bar of every four reads about 0.3 dB lower), so one bar alone made the lines jump
                     if let Some(k) = tally_bus {
+                        let cells = &SPREAD[k][self.tally_col];
+                        let had: u64 = cells.iter().map(|c| c.load(Ordering::Relaxed) as u64).sum();
                         for b in 0..NB {
-                            SPREAD[k][self.tally_col][b].store(self.tally[b], Ordering::Relaxed);
+                            let new = self.tally[b] * 4;
+                            let v = if had > 0 { (3 * cells[b].load(Ordering::Relaxed) + new) / 4 } else { new };
+                            cells[b].store(v, Ordering::Relaxed);
                         }
                     } else if role == Role::Master && self.ceiling_n > 0 {
-                        AT_CEILING[self.tally_col].store((self.ceiling_hit as f32 / self.ceiling_n as f32).to_bits(), Ordering::Relaxed);
+                        let new = self.ceiling_hit as f32 / self.ceiling_n as f32;
+                        let old = f32::from_bits(AT_CEILING[self.tally_col].load(Ordering::Relaxed));
+                        let v = if old > 0.0 && old.is_finite() { 0.75 * old + 0.25 * new } else { new };
+                        AT_CEILING[self.tally_col].store(v.to_bits(), Ordering::Relaxed);
                     }
                 }
                 self.tally = [0; NB];

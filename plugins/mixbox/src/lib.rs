@@ -283,6 +283,20 @@ const MAX_LAG: usize = FINE / 2;
 static PLAYHEAD: AtomicU32 = AtomicU32::new(0);
 static PLAYING_AT: AtomicU64 = AtomicU64::new(0);
 static REFERENCE_HELD: AtomicBool = AtomicBool::new(false);
+/// The timing, once found, is kept: how late each bus is and where the kick sits do not change while the
+/// song plays, but working them out afresh in a part without drums moved the whole picture off the beat.
+/// `KICK` is where the kick was found; `TIMING_STABLE` counts looks that agreed; `TIMING_REV` goes up when
+/// the kept timing changes, so the Master copy saves it with the project.
+static TIMING_LOCKED: AtomicBool = AtomicBool::new(false);
+static KICK: AtomicI32 = AtomicI32::new(0);
+static TIMING_STABLE: AtomicU32 = AtomicU32::new(0);
+#[allow(clippy::declare_interior_mutable_const)]
+const NO_TIMING: AtomicI32 = AtomicI32::new(i32::MIN);
+static TIMING_LAST: [AtomicI32; 6] = [NO_TIMING; 6];
+static TIMING_REV: AtomicU32 = AtomicU32::new(0);
+/// A press of "Hold reference" in any window, for the copy on the reference track to act on: 1 = hold
+/// what it has, 2 = let go and listen again.
+static REF_WANT: AtomicU32 = AtomicU32::new(0);
 /// "Hold the box": no copy writes into the picture, so it stays as it is when the song moves on.
 static FROZEN: AtomicBool = AtomicBool::new(false);
 
@@ -430,8 +444,15 @@ pub struct MixBoxParams {
     #[id = "freeze"]
     pub freeze: BoolParam,
     /// A Reference copy stops listening and keeps its box.
+    /// Older projects held the reference with this switch; it is only read when the project loads.
     #[id = "hold"]
     pub hold: BoolParam,
+    /// The Master copy: the kept timing (how late each of the five buses is, where the kick is, kept or not).
+    #[persist = "timing"]
+    pub timing: Arc<RwLock<Vec<f32>>>,
+    /// Whether this copy (on the reference track) holds its reference. Saved with the project.
+    #[persist = "held-on"]
+    pub held_on: Arc<RwLock<Vec<f32>>>,
     /// Every change of this switch empties all boxes.
     #[id = "clear"]
     pub clear: BoolParam,
@@ -450,7 +471,7 @@ impl Default for MixBoxParams {
         };
         let more = Arc::new(AtomicBool::new(false));
         MixBoxParams {
-            editor_state: ViziaState::new(|| (900, 476)),
+            editor_state: ViziaState::new(|| (900, 512)),
             more,
             role: EnumParam::new("This is", Role::Drums),
             view: EnumParam::new("Show", Show::Whole),
@@ -477,6 +498,8 @@ impl Default for MixBoxParams {
             look: EnumParam::new("Draw", Look::Stack),
             freeze: BoolParam::new("Hold the box", false),
             hold: BoolParam::new("Hold reference", false),
+            held_on: Arc::new(RwLock::new(vec![0.0])),
+            timing: Arc::new(RwLock::new(vec![0.0; 7])),
             clear: BoolParam::new("Clear", false),
             held: Arc::new(RwLock::new(Vec::new())),
         }
@@ -494,6 +517,10 @@ pub struct MixBox {
     give: Option<GiveWay>,
     saved_top: f32,
     give_most: f32,
+    /// The copy on the reference track: whether it holds its reference.
+    ref_on: bool,
+    /// The Master copy: the kept timing it last saved.
+    timing_rev_seen: u32,
     /// How this copy's bus is spread over level in the column being played, and which column that is.
     tally: [u32; NB],
     tally_col: usize,
@@ -510,7 +537,7 @@ pub struct MixBox {
 
 impl Default for MixBox {
     fn default() -> Self {
-        MixBox { params: Arc::new(MixBoxParams::default()), grid: None, grid_c: None, carver: None, give: None, saved_top: UNSET_DB, give_most: 0.0, tally: [0; NB], tally_col: usize::MAX, ceiling_hit: 0, ceiling_n: 0, last_clear_cuts: [None; 2], cut_rev_seen: u32::MAX, saved_shift: i32::MIN, sample_rate: 44100.0, last_clear: None, was_playing: false }
+        MixBox { params: Arc::new(MixBoxParams::default()), grid: None, grid_c: None, carver: None, give: None, saved_top: UNSET_DB, give_most: 0.0, ref_on: false, timing_rev_seen: 0, tally: [0; NB], tally_col: usize::MAX, ceiling_hit: 0, ceiling_n: 0, last_clear_cuts: [None; 2], cut_rev_seen: u32::MAX, saved_shift: i32::MIN, sample_rate: 44100.0, last_clear: None, was_playing: false }
     }
 }
 
@@ -543,29 +570,51 @@ fn picture(view: Show, ceil: bool) -> Picture {
 /// Works out how late every bus is against the master and how late the whole picture is against the beat.
 /// Done by the window a couple of times a second, never while audio runs.
 fn line_up(snap: bool, nudge: i32) {
-    let (d, g, s, o) = (DRUMS.fine(Show::Whole), GROWLS.fine(Show::Whole), SUB.fine(Show::Whole), OTHER.fine(Show::Whole));
     let mut lag = [0usize; 5];
-    if MASTER.seen() {
-        let m = MASTER.fine(Show::Whole);
-        let l = lags(&[&d[..], &g[..], &s[..], &o[..]], &m, MAX_LAG);
-        lag[..4].copy_from_slice(&l[..4]);
-        if BUS.seen() {
-            // the master is the drums, the bus and the rest: the bus takes the place of the growls and the sub
-            let bus = BUS.fine(Show::Whole);
-            lag[4] = lags(&[&d[..], &bus[..], &o[..]], &m, MAX_LAG)[1];
+    if TIMING_LOCKED.load(Ordering::Relaxed) {
+        for k in 0..5 {
+            lag[k] = LAG[k].load(Ordering::Relaxed).max(0) as usize;
+        }
+    } else {
+        let (d, g, s, o) = (DRUMS.fine(Show::Whole), GROWLS.fine(Show::Whole), SUB.fine(Show::Whole), OTHER.fine(Show::Whole));
+        if MASTER.seen() {
+            let m = MASTER.fine(Show::Whole);
+            let l = lags(&[&d[..], &g[..], &s[..], &o[..]], &m, MAX_LAG);
+            lag[..4].copy_from_slice(&l[..4]);
+            if BUS.seen() {
+                // the master is the drums, the bus and the rest: the bus takes the place of the growls and the sub
+                let bus = BUS.fine(Show::Whole);
+                lag[4] = lags(&[&d[..], &bus[..], &o[..]], &m, MAX_LAG)[1];
+            }
+        }
+        for k in 0..5 {
+            LAG[k].store(lag[k] as i32, Ordering::Relaxed);
+        }
+        let mut moved = vec![0.0f32; FCELLS];
+        for row in 0..BANDS {
+            for t in 0..FINE {
+                moved[row * FINE + (t + lag[0]) % FINE] = d[row * FINE + t];
+            }
+        }
+        let kick = if snap && DRUMS.seen() { beat_offset(&moved) } else { 0 };
+        KICK.store(kick, Ordering::Relaxed);
+        // five seconds of looks that agree (to a step) with drums, growls or bus, and master all playing: keep it
+        let now = [lag[0] as i32, lag[1] as i32, lag[2] as i32, lag[3] as i32, lag[4] as i32, kick];
+        let same = (0..6).all(|i| (TIMING_LAST[i].load(Ordering::Relaxed) - now[i]).abs() <= 1);
+        let full = DRUMS.seen() && MASTER.seen() && (GROWLS.seen() || BUS.seen()) && clock_ms().saturating_sub(PLAYING_AT.load(Ordering::Relaxed)) < 500;
+        if same && full {
+            if TIMING_STABLE.fetch_add(1, Ordering::Relaxed) + 1 >= 10 {
+                TIMING_LOCKED.store(true, Ordering::Relaxed);
+                TIMING_REV.fetch_add(1, Ordering::Relaxed);
+            }
+        } else {
+            TIMING_STABLE.store(0, Ordering::Relaxed);
+            for i in 0..6 {
+                TIMING_LAST[i].store(now[i], Ordering::Relaxed);
+            }
         }
     }
-    for k in 0..5 {
-        LAG[k].store(lag[k] as i32, Ordering::Relaxed);
-    }
-    let mut moved = vec![0.0f32; FCELLS];
-    for row in 0..BANDS {
-        for t in 0..FINE {
-            moved[row * FINE + (t + lag[0]) % FINE] = d[row * FINE + t];
-        }
-    }
-    let kick = if snap && DRUMS.seen() { beat_offset(&moved) } else { 0 };
-    SNAP.store(kick - nudge * (FINE / 8) as i32, Ordering::Relaxed);
+    SNAP.store(KICK.load(Ordering::Relaxed) - nudge * (FINE / 8) as i32, Ordering::Relaxed);
     // the reference is laid over the finished mix by its hits (it is a whole mix: no kick to pick out)
     let ref_late = if snap && REFERENCE.seen() && MASTER.seen() {
         let (m, back) = (MASTER.fine(Show::Whole), SNAP.load(Ordering::Relaxed));
@@ -744,7 +793,8 @@ fn lines(p: &MixBoxParams, weighed: &[String]) -> [String; 12] {
         String::from("Timing: not lined up. Every track hears the song late by a different amount; the Master copy is what lines them up")
     } else {
         format!(
-            "Timing: lined up from the master. Ahead of it: drums {:.0} ms, growls {:.0} ms, sub {:.0} ms. Picture moved back {snap:.0} ms (kick on beat 1)",
+            "Timing {}: drums {:.0} ms, growls {:.0} ms, sub {:.0} ms ahead of the master; picture moved back {snap:.0} ms (kick on beat 1)",
+            if TIMING_LOCKED.load(Ordering::Relaxed) { "kept (Line up again redoes it)" } else { "settling: play the drop for five seconds" },
             ms(0),
             ms(1),
             ms(2)
@@ -816,7 +866,11 @@ fn lines(p: &MixBoxParams, weighed: &[String]) -> [String; 12] {
             level(pic.o[hover])
         )
     } else {
-        String::from("Point at a spot in the box to read it")
+        match p.carve.value() {
+            Carve::Off => String::from("Point at a spot in the box to read it. To cut: set Carve to Growls or Sub, then click spots"),
+            Carve::Growls => String::from("Carving the growls: click a spot to take 3 dB out, drag to paint, right-click to put it back"),
+            Carve::Sub => String::from("Carving the sub: click a spot to take 3 dB out, drag to paint, right-click to put it back"),
+        }
     };
     let depth = f32::from_bits(GIVE_DEPTH.load(Ordering::Relaxed));
     let who = match GIVE_ROLE.load(Ordering::Relaxed) {
@@ -841,8 +895,9 @@ fn lines(p: &MixBoxParams, weighed: &[String]) -> [String; 12] {
     };
     let part = |i: usize| weighed.get(i).cloned().unwrap_or_default();
     let reference_line = match gap(view) {
-        None if REFERENCE_HELD.load(Ordering::Relaxed) => String::from("Reference: held. Play the drop to compare"),
-        None => String::from("Reference: none held (play the reference's drop, then press Hold reference on its copy)"),
+        None if REFERENCE_HELD.load(Ordering::Relaxed) => String::from("Reference: held. Play your drop to compare"),
+        None if REFERENCE.seen() => String::from("Reference: listening. Play the reference track's drop, then press Hold reference"),
+        None => String::from("Reference: none. Needs a Mix Box set to \"Reference\" on your reference track; play its drop, then press Hold reference"),
         Some((_, mine, theirs)) => {
             let (all_m, all_r): (f32, f32) = (mine.iter().sum(), theirs.iter().sum());
             let (mut under_row, mut over_row) = ((0usize, 0.0f32), (0usize, 0.0f32));
@@ -883,11 +938,17 @@ struct Data {
     freeze_seen: bool,
     /// Whether the details are shown.
     more: bool,
+    /// Whether a reference is held (for the button's name).
+    ref_held: bool,
 }
 
 enum Msg {
     Tick,
     More,
+    /// "Hold reference" / "Release reference".
+    HoldRef,
+    /// "Line up again": the kept timing is dropped and worked out afresh.
+    LineUp,
     /// The three "clear" buttons: growl cuts, sub cuts, every box.
     ClearCuts(usize),
     ClearBoxes,
@@ -906,6 +967,12 @@ impl Model for Data {
                 CUT_REV.fetch_add(1, Ordering::Relaxed);
             }
             Msg::ClearBoxes => clear_boxes(),
+            Msg::LineUp => {
+                TIMING_LOCKED.store(false, Ordering::Relaxed);
+                TIMING_STABLE.store(0, Ordering::Relaxed);
+                TIMING_REV.fetch_add(1, Ordering::Relaxed);
+            }
+            Msg::HoldRef => REF_WANT.store(if REFERENCE_HELD.load(Ordering::Relaxed) { 2 } else { 1 }, Ordering::Relaxed),
             Msg::Tick => {
                 self.tick = self.tick.wrapping_add(1);
                 // the "clear cuts" switches also work while nothing plays (the audio side only looks
@@ -936,6 +1003,10 @@ impl Model for Data {
                     self.weighed = weigh();
                 }
                 if self.tick % 6 == 0 {
+                    let held = REFERENCE_HELD.load(Ordering::Relaxed);
+                    if held != self.ref_held {
+                        self.ref_held = held;
+                    }
                     let l = lines(&self.params, &self.weighed).to_vec();
                     if l != self.lines {
                         self.lines = l;
@@ -1075,13 +1146,17 @@ impl View for BoxView {
         let cell = |row: usize, col: usize| (b.x + col as f32 * cw, b.y + (BANDS - 1 - row) as f32 * ch);
 
         if self.reference || params.look.value() == Look::Reference {
+            // every spot against the reference's own loudest spot: 30 dB from dark to full, as a bar that
+            // fills the cell from the bottom, so loud and quiet read at a glance (plain grey cells all looked alike)
             let r = db_of(&REFERENCE.power(view, -REF_SNAP.load(Ordering::Relaxed)));
+            let top = r.iter().cloned().fold(SILENT, f32::max);
             for row in 0..BANDS {
                 for col in 0..COLS {
-                    let a = strength(r[row * COLS + col]);
-                    if a > 0.0 {
+                    let a = ((r[row * COLS + col] - (top - 30.0)) / 30.0).clamp(0.0, 1.0);
+                    if a > 0.02 && top > SILENT {
                         let (x, y) = cell(row, col);
-                        fill(canvas, x + 0.5, y + 0.5, cw - 1.0, ch - 1.0, vg::Color::rgbaf(0.78, 0.78, 0.80, a));
+                        let h = (ch - 1.0) * a;
+                        fill(canvas, x + 0.5, y + 0.5 + (ch - 1.0) - h, cw - 1.0, h, vg::Color::rgbaf(0.93, 0.80, 0.42, 0.35 + 0.65 * a));
                     }
                 }
             }
@@ -1306,7 +1381,7 @@ impl Plugin for MixBox {
             }
             assets::register_noto_sans_light(cx);
             assets::register_noto_sans_thin(cx);
-            Data { params: params.clone(), lines: lines(&params, &[]).to_vec(), tick: 0, weighed: Vec::new(), freeze_seen: params.freeze.value(), more: params.more.load(Ordering::Relaxed), clear_seen: [params.clear_g.value(), params.clear_s.value()], bars_seen: params.bars.value().count() }.build(cx);
+            Data { params: params.clone(), lines: lines(&params, &[]).to_vec(), tick: 0, weighed: Vec::new(), freeze_seen: params.freeze.value(), more: params.more.load(Ordering::Relaxed), ref_held: REFERENCE_HELD.load(Ordering::Relaxed), clear_seen: [params.clear_g.value(), params.clear_s.value()], bars_seen: params.bars.value().count() }.build(cx);
 
             // the boxes change without anybody touching the window, so it refreshes itself
             let state = state_for_ticker.clone();
@@ -1373,7 +1448,7 @@ impl Plugin for MixBox {
                             HStack::new(cx, |cx| {
                                 setting(cx, "Cuts repeat every", |p| &p.bars);
                                 ParamButton::new(cx, Data::params, |p| &p.cuts_on).with_label("Cuts on (this copy)").width(Pixels(170.0)).top(Pixels(3.0));
-                                ParamButton::new(cx, Data::params, |p| &p.hold).with_label("Hold reference").width(Pixels(150.0)).top(Pixels(3.0));
+                                Button::new(cx, |cx| cx.emit(Msg::LineUp), |cx| Label::new(cx, "Line up again")).width(Pixels(130.0)).top(Pixels(3.0));
                             })
                             .height(Pixels(30.0))
                             .col_between(Pixels(20.0));
@@ -1395,11 +1470,18 @@ impl Plugin for MixBox {
                     pick(cx, "This is", 50.0, 190.0, |p| &p.role);
                     pick(cx, "Draw", 36.0, 190.0, |p| &p.look);
                     pick(cx, "Show", 38.0, 100.0, |p| &p.view);
+                })
+                .height(Pixels(30.0))
+                .top(Pixels(8.0))
+                .col_between(Pixels(14.0));
+                HStack::new(cx, |cx| {
+                    pick(cx, "Carve", 50.0, 190.0, |p| &p.carve);
+                    Button::new(cx, |cx| cx.emit(Msg::HoldRef), |cx| Label::new(cx, Data::ref_held.map(|h| if *h { "Release reference" } else { "Hold reference" }))).top(Pixels(3.0)).width(Pixels(150.0));
                     ParamButton::new(cx, Data::params, |p| &p.freeze).with_label("Hold the box").width(Pixels(110.0)).top(Pixels(3.0));
                     Button::new(cx, |cx| cx.emit(Msg::More), |cx| Label::new(cx, Data::more.map(|m| if *m { "Back" } else { "Details" }))).top(Pixels(3.0)).width(Pixels(80.0));
                 })
                 .height(Pixels(30.0))
-                .top(Pixels(8.0))
+                .top(Pixels(4.0))
                 .col_between(Pixels(14.0));
             })
             .class("root")
@@ -1459,7 +1541,21 @@ impl Plugin for MixBox {
             }
         }
         // a held reference comes back with the project
-        if self.params.role.value() == Role::Reference && self.params.hold.value() {
+        // the Master copy brings the kept timing back with the project
+        if self.params.role.value() == Role::Master {
+            if let Ok(t) = self.params.timing.read() {
+                if t.len() == 7 && t[6] > 0.5 {
+                    for k in 0..5 {
+                        LAG[k].store(t[k] as i32, Ordering::Relaxed);
+                    }
+                    KICK.store(t[5] as i32, Ordering::Relaxed);
+                    TIMING_LOCKED.store(true, Ordering::Relaxed);
+                }
+            }
+            self.timing_rev_seen = TIMING_REV.load(Ordering::Relaxed);
+        }
+        self.ref_on = self.params.hold.value() || self.params.held_on.read().map(|h| h.first().map_or(false, |v| *v > 0.5)).unwrap_or(false);
+        if self.params.role.value() == Role::Reference && self.ref_on {
             if let Ok(held) = self.params.held.read() {
                 if held.len() == 2 * FCELLS {
                     for i in 0..FCELLS {
@@ -1503,10 +1599,38 @@ impl Plugin for MixBox {
         }
         self.last_clear = Some(c);
 
-        let hold = self.params.hold.value();
-        if role == Role::Reference {
-            REFERENCE_HELD.store(hold, Ordering::Relaxed);
+        if role == Role::Master {
+            let rev = TIMING_REV.load(Ordering::Relaxed);
+            if rev != self.timing_rev_seen {
+                if let Ok(mut t) = self.params.timing.try_write() {
+                    if t.len() == 7 {
+                        for k in 0..5 {
+                            t[k] = LAG[k].load(Ordering::Relaxed) as f32;
+                        }
+                        t[5] = KICK.load(Ordering::Relaxed) as f32;
+                        t[6] = if TIMING_LOCKED.load(Ordering::Relaxed) { 1.0 } else { 0.0 };
+                        self.timing_rev_seen = rev;
+                    }
+                }
+            }
         }
+        if role == Role::Reference {
+            let was = self.ref_on;
+            match REF_WANT.swap(0, Ordering::Relaxed) {
+                1 => self.ref_on = true,
+                2 => self.ref_on = false,
+                _ => {}
+            }
+            if self.ref_on != was {
+                if let Ok(mut on) = self.params.held_on.try_write() {
+                    if let Some(v) = on.first_mut() {
+                        *v = if self.ref_on { 1.0 } else { 0.0 };
+                    }
+                }
+            }
+            REFERENCE_HELD.store(self.ref_on, Ordering::Relaxed);
+        }
+        let hold = self.ref_on;
 
         // the two "clear cuts" switches work from any copy
         for (k, now) in [(0usize, self.params.clear_g.value()), (1usize, self.params.clear_s.value())] {

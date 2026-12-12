@@ -1481,7 +1481,7 @@ impl Plugin for MixBox {
                             .col_between(Pixels(20.0));
                             HStack::new(cx, |cx| {
                                 setting(cx, "Cuts repeat every", |p| &p.bars);
-                                ParamTap::new(cx, Data::params, |p| &p.cuts_on).with_label("Cuts on (this copy)").width(Pixels(170.0)).top(Pixels(3.0));
+                                ParamButton::new(cx, Data::params, |p| &p.cuts_on).with_label("Cuts on (this copy)").width(Pixels(170.0)).top(Pixels(3.0));
                                 Tap::new(cx, |cx| cx.emit(Msg::LineUp), |cx| Label::new(cx, "Line up again")).width(Pixels(130.0)).top(Pixels(3.0));
                             })
                             .height(Pixels(30.0))
@@ -1490,8 +1490,8 @@ impl Plugin for MixBox {
                                 Tap::new(cx, |cx| cx.emit(Msg::ClearCuts(0)), |cx| Label::new(cx, "Clear growl cuts")).width(Pixels(150.0));
                                 Tap::new(cx, |cx| cx.emit(Msg::ClearCuts(1)), |cx| Label::new(cx, "Clear sub cuts")).width(Pixels(150.0));
                                 Tap::new(cx, |cx| cx.emit(Msg::ClearBoxes), |cx| Label::new(cx, "Clear all boxes")).width(Pixels(150.0));
-                                ParamTap::new(cx, Data::params, |p| &p.snap).with_label("Kick on beat 1").width(Pixels(150.0));
-                                ParamTap::new(cx, Data::params, |p| &p.ceil).with_label("After the ceiling").width(Pixels(150.0));
+                                ParamButton::new(cx, Data::params, |p| &p.snap).with_label("Kick on beat 1").width(Pixels(150.0));
+                                ParamButton::new(cx, Data::params, |p| &p.ceil).with_label("After the ceiling").width(Pixels(150.0));
                             })
                             .height(Pixels(30.0))
                             .top(Pixels(6.0))
@@ -1511,7 +1511,7 @@ impl Plugin for MixBox {
                 HStack::new(cx, |cx| {
                     pick(cx, "Carve", 50.0, 190.0, |p| &p.carve);
                     Tap::new(cx, |cx| cx.emit(Msg::HoldRef), |cx| Label::new(cx, Data::ref_held.map(|h| if *h { "Release reference" } else { "Hold reference" }))).top(Pixels(3.0)).width(Pixels(150.0));
-                    ParamTap::new(cx, Data::params, |p| &p.freeze).with_label("Hold the box").width(Pixels(110.0)).top(Pixels(3.0));
+                    ParamButton::new(cx, Data::params, |p| &p.freeze).with_label("Hold the box").width(Pixels(110.0)).top(Pixels(3.0));
                     Tap::new(cx, |cx| cx.emit(Msg::More), |cx| Label::new(cx, Data::more.map(|m| if *m { "Back" } else { "Details" }))).top(Pixels(3.0)).width(Pixels(80.0));
                 })
                 .height(Pixels(30.0))

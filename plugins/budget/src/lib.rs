@@ -146,9 +146,8 @@ fn db(name: &str, default: f32, min: f32, max: f32) -> FloatParam {
 impl Default for BudgetParams {
     fn default() -> Self {
         let more = Arc::new(AtomicBool::new(false));
-        let m = more.clone();
         BudgetParams {
-            editor_state: ViziaState::new(move || if m.load(Ordering::Relaxed) { (760, 690) } else { (760, 516) }),
+            editor_state: ViziaState::new(|| (760, 520)),
             more,
             bus: EnumParam::new("This is", Bus::Drums),
             thr: db("Trigger within", 12.0, 3.0, 40.0),
@@ -334,12 +333,11 @@ enum Msg {
 }
 
 impl Model for Data {
-    fn event(&mut self, cx: &mut EventContext, event: &mut Event) {
+    fn event(&mut self, _cx: &mut EventContext, event: &mut Event) {
         event.map(|e, _| match e {
             Msg::More => {
                 self.more = !self.more;
                 self.params.more.store(self.more, Ordering::Relaxed);
-                cx.emit(GuiContextEvent::Resize);
             }
             Msg::Tick => {
                 self.tick = self.tick.wrapping_add(1);
@@ -491,43 +489,45 @@ impl Plugin for Budget {
                 })
                 .height(Pixels(36.0))
                 .col_between(Pixels(10.0));
-                HStack::new(cx, |cx| {
-                    Label::new(cx, "").width(Pixels(14.0));
-                    Label::new(cx, "").width(Pixels(200.0));
-                    Label::new(cx, "now").class("sub").width(Pixels(150.0));
-                    Label::new(cx, "limit").class("sub").width(Pixels(110.0));
-                    Label::new(cx, "left").class("sub").width(Pixels(210.0));
-                })
-                .height(Pixels(22.0))
-                .top(Pixels(6.0))
-                .col_between(Pixels(8.0));
-                Label::new(cx, "CLAP OVER THE GROWLS").class("section").height(Pixels(22.0)).top(Pixels(4.0));
-                line(cx, R_MARGIN, "clap above the growls", |p| &p.margin);
-                Label::new(cx, "GROWLS").class("section").height(Pixels(22.0)).top(Pixels(4.0));
-                line(cx, R_G_AFTER, "right after the clap", |p| &p.g_after);
-                line(cx, R_G_REST, "rest of the bar", |p| &p.g_rest);
-                line(cx, R_G_BEFORE, "just before the clap", |p| &p.g_before);
-                Label::new(cx, "SUB").class("section").height(Pixels(22.0)).top(Pixels(4.0));
-                line(cx, R_S_UNDER, "under the clap", |p| &p.s_under);
-                line(cx, R_S_REST, "rest of the bar", |p| &p.s_rest);
-                line(cx, R_K_UNDER, "down while the kick sounds", |p| &p.k_under);
-                Label::new(cx, "CLAP WIDTH").class("section").height(Pixels(22.0)).top(Pixels(4.0));
-                line(cx, R_MONO, "clap body lost in mono", |p| &p.mono_max);
-
-                Button::new(cx, |cx| cx.emit(Msg::More), |cx| Label::new(cx, Data::more.map(|m| if *m { "Less" } else { "Setup" }))).top(Pixels(10.0)).width(Pixels(90.0));
+                // one window size: Setup swaps the table for the setup rows
                 Binding::new(cx, Data::more, |cx, more| {
-                    if more.get(cx) {
-                        VStack::new(cx, |cx| {
+                    let more = more.get(cx);
+                    VStack::new(cx, |cx| {
+                        if more {
                             Label::new(cx, "Copies: drums and growl + sub bus (clap on the sidechain), sub track (kick on the sidechain)").class("sub").height(Pixels(22.0)).top(Pixels(6.0));
                             setting(cx, "This is", |p| &p.bus);
                             setting(cx, "Trigger within", |p| &p.thr);
                             setting(cx, "Level change after this", |p| &p.trim);
                             setting(cx, "Then clipped at full scale", |p| &p.clip_after);
                             Label::new(cx, Data::clap).class("sub").height(Pixels(24.0)).top(Pixels(4.0));
-                        })
-                        .height(Auto);
-                    }
+                        } else {
+                            HStack::new(cx, |cx| {
+                                Label::new(cx, "").width(Pixels(14.0));
+                                Label::new(cx, "").width(Pixels(200.0));
+                                Label::new(cx, "now").class("sub").width(Pixels(150.0));
+                                Label::new(cx, "limit").class("sub").width(Pixels(110.0));
+                                Label::new(cx, "left").class("sub").width(Pixels(210.0));
+                            })
+                            .height(Pixels(22.0))
+                            .top(Pixels(6.0))
+                            .col_between(Pixels(8.0));
+                            Label::new(cx, "CLAP OVER THE GROWLS").class("section").height(Pixels(22.0)).top(Pixels(4.0));
+                            line(cx, R_MARGIN, "clap above the growls", |p| &p.margin);
+                            Label::new(cx, "GROWLS").class("section").height(Pixels(22.0)).top(Pixels(4.0));
+                            line(cx, R_G_AFTER, "right after the clap", |p| &p.g_after);
+                            line(cx, R_G_REST, "rest of the bar", |p| &p.g_rest);
+                            line(cx, R_G_BEFORE, "just before the clap", |p| &p.g_before);
+                            Label::new(cx, "SUB").class("section").height(Pixels(22.0)).top(Pixels(4.0));
+                            line(cx, R_S_UNDER, "under the clap", |p| &p.s_under);
+                            line(cx, R_S_REST, "rest of the bar", |p| &p.s_rest);
+                            line(cx, R_K_UNDER, "down while the kick sounds", |p| &p.k_under);
+                            Label::new(cx, "CLAP WIDTH").class("section").height(Pixels(22.0)).top(Pixels(4.0));
+                            line(cx, R_MONO, "clap body lost in mono", |p| &p.mono_max);
+                        }
+                    })
+                    .height(Pixels(376.0));
                 });
+                Button::new(cx, |cx| cx.emit(Msg::More), |cx| Label::new(cx, Data::more.map(|m| if *m { "Back" } else { "Setup" }))).top(Pixels(10.0)).width(Pixels(90.0));
             })
             .class("root")
             .child_left(Pixels(16.0))

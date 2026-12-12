@@ -88,14 +88,9 @@ impl Default for ClapSpaceParams {
     fn default() -> Self {
         let more = Arc::new(AtomicBool::new(false));
         let sub_shown = Arc::new(AtomicBool::new(false));
-        let (m, sub) = (more.clone(), sub_shown.clone());
+        let sub = sub_shown.clone();
         ClapSpaceParams {
-            editor_state: ViziaState::new(move || match (sub.load(Ordering::Relaxed), m.load(Ordering::Relaxed)) {
-                (false, false) => (380, 440),
-                (false, true) => (380, 750),
-                (true, false) => (380, 262),
-                (true, true) => (380, 362),
-            }),
+            editor_state: ViziaState::new(move || if sub.load(Ordering::Relaxed) { (380, 266) } else { (380, 500) }),
             more,
             sub_shown,
             on: BoolParam::new("On", true),
@@ -216,12 +211,11 @@ enum Msg {
 }
 
 impl Model for Data {
-    fn event(&mut self, cx: &mut EventContext, event: &mut Event) {
+    fn event(&mut self, _cx: &mut EventContext, event: &mut Event) {
         event.map(|e, _| match e {
             Msg::More => {
                 self.more = !self.more;
                 self.params.more.store(self.more, Ordering::Relaxed);
-                cx.emit(GuiContextEvent::Resize);
             }
         });
     }
@@ -281,34 +275,49 @@ impl Plugin for ClapSpace {
                 Label::new(cx, "Makes room for the hit on its sidechain").class("sub").height(Pixels(22.0));
                 row(cx, "On", |p| &p.on);
                 row(cx, "Job", |p| &p.job);
-                // only the rows the chosen job uses
+                // only the rows the chosen job uses; "More settings" swaps them for the fine ones
                 Binding::new(cx, Data::params.map(|p| p.job.value() == Job::Sub), |cx, is_sub| {
                     let is_sub = is_sub.get(cx);
-                    let params = Data::params.get(cx);
-                    if params.sub_shown.swap(is_sub, Ordering::Relaxed) != is_sub {
-                        cx.emit(GuiContextEvent::Resize);
-                    }
-                    VStack::new(cx, |cx| {
-                    if is_sub {
-                        section(cx, "SUB: OUT AT THE HIT");
-                        row(cx, "Down until", |p| &p.sub_hold);
-                        row(cx, "Full again at", |p| &p.sub_back);
-                    } else {
-                        section(cx, "DUCK AFTER THE HIT");
-                        row(cx, "Easy (two knobs)", |p| &p.easy);
-                        row(cx, "Duck", |p| &p.amount);
-                        row(cx, "Back by", |p| &p.length);
-                        section(cx, "DIP BEFORE THE HIT");
-                        row(cx, "Dip", |p| &p.pre);
-                        row(cx, "Under the hit by", |p| &p.pre_margin);
-                        row(cx, "Under the click by", |p| &p.pre_click);
-                        row(cx, "Dip at most", |p| &p.pre_cap);
-                    }
-                    })
-                    .height(Auto);
+                    // the size the window opens at next time follows the job
+                    Data::params.get(cx).sub_shown.store(is_sub, Ordering::Relaxed);
+                    Binding::new(cx, Data::more, move |cx, more| {
+                        let more = more.get(cx);
+                        VStack::new(cx, |cx| {
+                            if more {
+                                section(cx, "TRIGGER");
+                                row(cx, "Trigger within", |p| &p.thr);
+                                row(cx, "Down before the hit", |p| &p.before);
+                                if !is_sub {
+                                    section(cx, "DUCK, FINE (WHEN EASY IS OFF)");
+                                    row(cx, "Duck by", |p| &p.depth);
+                                    row(cx, "Back at", |p| &p.back);
+                                    row(cx, "Then softer by", |p| &p.soft1);
+                                    row(cx, "until", |p| &p.soft1_to);
+                                    row(cx, "then softer by", |p| &p.soft2);
+                                    row(cx, "until", |p| &p.soft2_to);
+                                    row(cx, "Above", |p| &p.split);
+                                }
+                            } else if is_sub {
+                                section(cx, "SUB: OUT AT THE HIT");
+                                row(cx, "Down until", |p| &p.sub_hold);
+                                row(cx, "Full again at", |p| &p.sub_back);
+                            } else {
+                                section(cx, "DUCK AFTER THE HIT");
+                                row(cx, "Easy (two knobs)", |p| &p.easy);
+                                row(cx, "Duck", |p| &p.amount);
+                                row(cx, "Back by", |p| &p.length);
+                                section(cx, "DIP BEFORE THE HIT");
+                                row(cx, "Dip", |p| &p.pre);
+                                row(cx, "Under the hit by", |p| &p.pre_margin);
+                                row(cx, "Under the click by", |p| &p.pre_click);
+                                row(cx, "Dip at most", |p| &p.pre_cap);
+                            }
+                        })
+                        .height(Pixels(if is_sub { 84.0 } else { 308.0 }));
+                    });
                 });
                 HStack::new(cx, |cx| {
-                    Button::new(cx, |cx| cx.emit(Msg::More), |cx| Label::new(cx, Data::more.map(|m| if *m { "Less" } else { "More settings" })));
+                    Button::new(cx, |cx| cx.emit(Msg::More), |cx| Label::new(cx, Data::more.map(|m| if *m { "Back" } else { "More settings" })));
                     Label::new(
                         cx,
                         Data::status.map(|s| {
@@ -326,31 +335,6 @@ impl Plugin for ClapSpace {
                 .height(Pixels(30.0))
                 .top(Pixels(10.0))
                 .col_between(Pixels(10.0));
-                Binding::new(cx, Data::more, |cx, more| {
-                    if more.get(cx) {
-                        VStack::new(cx, |cx| {
-                        section(cx, "TRIGGER");
-                        row(cx, "Trigger within", |p| &p.thr);
-                        row(cx, "Down before the hit", |p| &p.before);
-                        Binding::new(cx, Data::params.map(|p| p.job.value() == Job::Sub), |cx, is_sub| {
-                            if !is_sub.get(cx) {
-                                VStack::new(cx, |cx| {
-                                section(cx, "DUCK, FINE (WHEN EASY IS OFF)");
-                                row(cx, "Duck by", |p| &p.depth);
-                                row(cx, "Back at", |p| &p.back);
-                                row(cx, "Then softer by", |p| &p.soft1);
-                                row(cx, "until", |p| &p.soft1_to);
-                                row(cx, "then softer by", |p| &p.soft2);
-                                row(cx, "until", |p| &p.soft2_to);
-                                row(cx, "Above", |p| &p.split);
-                                })
-                                .height(Auto);
-                            }
-                        });
-                        })
-                        .height(Auto);
-                    }
-                });
             })
             .class("root")
             .child_left(Pixels(16.0))

@@ -70,9 +70,8 @@ fn ms(name: &str, default: f32, min: f32, max: f32) -> FloatParam {
 impl Default for ClapShaperParams {
     fn default() -> Self {
         let more = Arc::new(AtomicBool::new(false));
-        let m = more.clone();
         ClapShaperParams {
-            editor_state: ViziaState::new(move || if m.load(Ordering::Relaxed) { (380, 762) } else { (380, 300) }),
+            editor_state: ViziaState::new(|| (380, 430)),
             more,
             on: BoolParam::new("On", true),
             thr: db("Trigger within", 12.0, 3.0, 40.0),
@@ -156,12 +155,11 @@ enum Msg {
 }
 
 impl Model for Data {
-    fn event(&mut self, cx: &mut EventContext, event: &mut Event) {
+    fn event(&mut self, _cx: &mut EventContext, event: &mut Event) {
         event.map(|e, _| match e {
             Msg::More => {
                 self.more = !self.more;
                 self.params.more.store(self.more, Ordering::Relaxed);
-                cx.emit(GuiContextEvent::Resize);
             }
         });
     }
@@ -169,6 +167,20 @@ impl Model for Data {
 
 fn section(cx: &mut Context, name: &str) {
     Label::new(cx, name).class("section").height(Pixels(20.0)).top(Pixels(8.0));
+}
+
+/// A main control: the same row with air around it.
+fn main_row<P, FMap>(cx: &mut Context, label: &str, map: FMap)
+where
+    P: Param + 'static,
+    FMap: Fn(&Arc<ClapShaperParams>) -> &P + Copy + 'static,
+{
+    HStack::new(cx, |cx| {
+        Label::new(cx, label).class("plabel").width(Pixels(130.0));
+        ParamSlider::new(cx, Data::params, map).width(Pixels(200.0)).top(Stretch(1.0)).bottom(Stretch(1.0));
+    })
+    .height(Pixels(48.0))
+    .col_between(Pixels(8.0));
 }
 
 fn row<P, FMap>(cx: &mut Context, label: &str, map: FMap)
@@ -219,14 +231,35 @@ impl Plugin for ClapShaper {
             VStack::new(cx, |cx| {
                 Label::new(cx, "Clap Shaper").class("title").height(Pixels(34.0));
                 Label::new(cx, "Shapes the clap. Last on the clap's bus").class("sub").height(Pixels(22.0));
-                row(cx, "On", |p| &p.on);
-                row(cx, "Body", |p| &p.body_db);
-                row(cx, "Width", |p| &p.body_side_db);
-                row(cx, "Push into the clip", |p| &p.push_db);
-                row(cx, "Tail dip", |p| &p.tail_db);
-                row(cx, "Left/right split", |p| &p.tone_db);
+                // one window size: "More settings" swaps the six main controls for the fine ones
+                Binding::new(cx, Data::more, |cx, more| {
+                    let more = more.get(cx);
+                    VStack::new(cx, |cx| {
+                        if more {
+                            row(cx, "Trigger within", |p| &p.thr);
+                            row(cx, "Trigger from sidechain", |p| &p.key);
+                            row(cx, "Body from", |p| &p.body_from);
+                            row(cx, "Body to", |p| &p.body_to);
+                            row(cx, "Push from", |p| &p.push_from);
+                            row(cx, "Push to", |p| &p.push_to);
+                            row(cx, "Tail from", |p| &p.tail_from);
+                            row(cx, "Tail to", |p| &p.tail_to);
+                            row(cx, "Tail above", |p| &p.split);
+                            row(cx, "Tail to centre by", |p| &p.centre_db);
+                            row(cx, "Lean left to right by", |p| &p.lean_db);
+                        } else {
+                            main_row(cx, "On", |p| &p.on);
+                            main_row(cx, "Body", |p| &p.body_db);
+                            main_row(cx, "Width", |p| &p.body_side_db);
+                            main_row(cx, "Push into the clip", |p| &p.push_db);
+                            main_row(cx, "Tail dip", |p| &p.tail_db);
+                            main_row(cx, "Left/right split", |p| &p.tone_db);
+                        }
+                    })
+                    .height(Pixels(308.0));
+                });
                 HStack::new(cx, |cx| {
-                    Button::new(cx, |cx| cx.emit(Msg::More), |cx| Label::new(cx, Data::more.map(|m| if *m { "Less" } else { "More settings" })));
+                    Button::new(cx, |cx| cx.emit(Msg::More), |cx| Label::new(cx, Data::more.map(|m| if *m { "Back" } else { "More settings" })));
                     Label::new(
                         cx,
                         Data::status.map(|s| format!("claps {}   gain {:+.1} dB", s.claps.load(Ordering::Relaxed), s.gain_tenths.load(Ordering::Relaxed) as f32 / 10.0)),
@@ -237,29 +270,6 @@ impl Plugin for ClapShaper {
                 .height(Pixels(30.0))
                 .top(Pixels(10.0))
                 .col_between(Pixels(10.0));
-                Binding::new(cx, Data::more, |cx, more| {
-                    if more.get(cx) {
-                        VStack::new(cx, |cx| {
-                            section(cx, "TRIGGER");
-                            row(cx, "Trigger within", |p| &p.thr);
-                            row(cx, "From the sidechain", |p| &p.key);
-                            section(cx, "BODY RANGE");
-                            row(cx, "From", |p| &p.body_from);
-                            row(cx, "To", |p| &p.body_to);
-                            section(cx, "PUSH TIMING");
-                            row(cx, "From", |p| &p.push_from);
-                            row(cx, "To", |p| &p.push_to);
-                            section(cx, "TAIL");
-                            row(cx, "From", |p| &p.tail_from);
-                            row(cx, "To", |p| &p.tail_to);
-                            row(cx, "Above", |p| &p.split);
-                            row(cx, "To centre by", |p| &p.centre_db);
-                            section(cx, "LEAN (STARTS LEFT, ENDS RIGHT)");
-                            row(cx, "Lean by", |p| &p.lean_db);
-                        })
-                        .height(Auto);
-                    }
-                });
             })
             .class("root")
             .child_left(Pixels(16.0))

@@ -320,6 +320,9 @@ pub enum Look {
     /// The finished mix against the reference, spot by spot.
     #[name = "Gap to the reference"]
     Gap,
+    /// The held reference itself.
+    #[name = "The reference"]
+    Reference,
 }
 
 /// After how many bars the cuts repeat.
@@ -422,9 +425,8 @@ impl Default for MixBoxParams {
                 .with_value_to_string(formatters::v2s_f32_rounded(1))
         };
         let more = Arc::new(AtomicBool::new(false));
-        let m = more.clone();
         MixBoxParams {
-            editor_state: ViziaState::new(move || if m.load(Ordering::Relaxed) { (900, 1112) } else { (900, 480) }),
+            editor_state: ViziaState::new(|| (900, 476)),
             more,
             role: EnumParam::new("This is", Role::Drums),
             view: EnumParam::new("Show", Show::Whole),
@@ -864,12 +866,11 @@ enum Msg {
 }
 
 impl Model for Data {
-    fn event(&mut self, cx: &mut EventContext, event: &mut Event) {
+    fn event(&mut self, _cx: &mut EventContext, event: &mut Event) {
         event.map(|e, _| match e {
             Msg::More => {
                 self.more = !self.more;
                 self.params.more.store(self.more, Ordering::Relaxed);
-                cx.emit(GuiContextEvent::Resize);
             }
             Msg::Tick => {
                 self.tick = self.tick.wrapping_add(1);
@@ -1039,7 +1040,7 @@ impl View for BoxView {
         // the lowest row is drawn at the bottom
         let cell = |row: usize, col: usize| (b.x + col as f32 * cw, b.y + (BANDS - 1 - row) as f32 * ch);
 
-        if self.reference {
+        if self.reference || params.look.value() == Look::Reference {
             let r = db_of(&REFERENCE.power(view, -REF_SNAP.load(Ordering::Relaxed)));
             for row in 0..BANDS {
                 for col in 0..COLS {
@@ -1184,7 +1185,7 @@ impl View for BoxView {
     }
 }
 
-const ROW_H: f32 = 26.0;
+const ROW_H: f32 = 30.0;
 const BOX_W: f32 = 768.0;
 const LABEL_W: f32 = 70.0;
 
@@ -1293,36 +1294,29 @@ impl Plugin for MixBox {
                         .top(Pixels(11.0));
                 })
                 .height(Pixels(36.0));
-                labelled_box(cx, false);
-                HStack::new(cx, |cx| {
-                    Label::new(cx, "").width(Pixels(LABEL_W + 6.0));
-                    for beat in ["beat 1", "beat 2", "beat 3", "beat 4"] {
-                        Label::new(cx, beat).class("sub").width(Pixels(BOX_W / 4.0));
-                    }
-                })
-                .height(Pixels(20.0));
-                for i in 0..4 {
-                    Label::new(cx, Data::lines.map(move |l| l.get(i).cloned().unwrap_or_default())).class("read").height(Pixels(24.0)).width(Pixels(860.0));
-                }
-                HStack::new(cx, |cx| {
-                    pick(cx, "This is", 50.0, 190.0, |p| &p.role);
-                    pick(cx, "Draw", 36.0, 190.0, |p| &p.look);
-                    pick(cx, "Show", 38.0, 100.0, |p| &p.view);
-                    ParamButton::new(cx, Data::params, |p| &p.freeze).with_label("Hold the box").width(Pixels(110.0)).top(Pixels(3.0));
-                    Button::new(cx, |cx| cx.emit(Msg::More), |cx| Label::new(cx, Data::more.map(|m| if *m { "Less" } else { "Details" }))).top(Pixels(3.0)).width(Pixels(80.0));
-                })
-                .height(Pixels(30.0))
-                .top(Pixels(8.0))
-                .col_between(Pixels(14.0));
+                // one window size: Details swaps the box for the readings and settings
                 Binding::new(cx, Data::more, |cx, more| {
-                    if more.get(cx) {
+                    if !more.get(cx) {
+                        VStack::new(cx, |cx| {
+                            labelled_box(cx, false);
+                            HStack::new(cx, |cx| {
+                                Label::new(cx, "").width(Pixels(LABEL_W + 6.0));
+                                for beat in ["beat 1", "beat 2", "beat 3", "beat 4"] {
+                                    Label::new(cx, beat).class("sub").width(Pixels(BOX_W / 4.0));
+                                }
+                            })
+                            .height(Pixels(20.0));
+                            for i in 0..4 {
+                                Label::new(cx, Data::lines.map(move |l| l.get(i).cloned().unwrap_or_default())).class("read").height(Pixels(24.0)).width(Pixels(860.0));
+                            }
+                        })
+                        .height(Pixels(ROW_H * BANDS as f32 + 20.0 + 96.0 + 16.0));
+                    } else {
                         VStack::new(cx, |cx| {
                             section(cx, "MORE READINGS");
                             for i in 4..12 {
                                 Label::new(cx, Data::lines.map(move |l| l.get(i).cloned().unwrap_or_default())).class("sub").height(Pixels(20.0)).width(Pixels(860.0));
                             }
-                            section(cx, "REFERENCE (GAP VIEW: GREEN = MIX OVER IT, RED = UNDER, FULL COLOUR AT 9 DB)");
-                            labelled_box(cx, true);
                             section(cx, "SETTINGS");
                             HStack::new(cx, |cx| {
                                 setting(cx, "Drums ahead at the hit", |p| &p.margin);
@@ -1357,12 +1351,22 @@ impl Plugin for MixBox {
                                 ParamButton::new(cx, Data::params, |p| &p.ceil).with_label("After the ceiling").width(Pixels(150.0));
                             })
                             .height(Pixels(30.0))
-                            .top(Pixels(4.0))
+                            .top(Pixels(6.0))
                             .col_between(Pixels(14.0));
                         })
-                        .height(Auto);
+                        .height(Pixels(ROW_H * BANDS as f32 + 20.0 + 96.0 + 16.0));
                     }
                 });
+                HStack::new(cx, |cx| {
+                    pick(cx, "This is", 50.0, 190.0, |p| &p.role);
+                    pick(cx, "Draw", 36.0, 190.0, |p| &p.look);
+                    pick(cx, "Show", 38.0, 100.0, |p| &p.view);
+                    ParamButton::new(cx, Data::params, |p| &p.freeze).with_label("Hold the box").width(Pixels(110.0)).top(Pixels(3.0));
+                    Button::new(cx, |cx| cx.emit(Msg::More), |cx| Label::new(cx, Data::more.map(|m| if *m { "Back" } else { "Details" }))).top(Pixels(3.0)).width(Pixels(80.0));
+                })
+                .height(Pixels(30.0))
+                .top(Pixels(8.0))
+                .col_between(Pixels(14.0));
             })
             .class("root")
             .child_left(Pixels(14.0))

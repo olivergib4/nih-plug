@@ -269,6 +269,52 @@ pub fn beat_offset(drums: &[f32]) -> i32 {
     }
 }
 
+/// How many fine steps later the reference's hits come than the mix's (negative = earlier).
+///
+/// A reference is a whole mix, so the kick cannot be picked out of it the way it can from the drums bus
+/// (on Creator that search landed a third of a bar off, on the sub coming back). Instead the reference
+/// is laid over the mix: in every row, where the level jumps up is a hit, and the move that makes the
+/// reference's jumps fall on the mix's is the answer. Kick and clap jump in different rows, so the two
+/// do not get swapped.
+pub fn match_shift(reference: &[f32], mix: &[f32]) -> i32 {
+    if reference.len() != FCELLS || mix.len() != FCELLS {
+        return 0;
+    }
+    // how hard the level rises at every step, per row (dB over the last 3 steps, falls count as nothing)
+    let rises = |x: &[f32]| -> Vec<f32> {
+        let mut out = vec![0.0f32; FCELLS];
+        for row in 0..BANDS {
+            let top = x[row * FINE..(row + 1) * FINE].iter().cloned().fold(0.0f32, f32::max);
+            if top <= 1e-9 {
+                continue;
+            }
+            // a row is only listened to within 40 dB of its loudest step
+            let db = |t: usize| to_db(x[row * FINE + t % FINE].max(top * 1e-4));
+            for t in 0..FINE {
+                out[row * FINE + t] = (db(t) - db(t + FINE - 3)).clamp(0.0, 30.0);
+            }
+        }
+        out
+    };
+    let (a, b) = (rises(reference), rises(mix));
+    let mut best = (f32::MIN, 0i32);
+    for shift in -(FINE as i32 / 4)..=(FINE as i32 / 4) {
+        let mut score = 0.0;
+        for row in 0..BANDS {
+            for t in 0..FINE {
+                let from = (t as i32 + shift).rem_euclid(FINE as i32) as usize;
+                score += a[row * FINE + from] * b[row * FINE + t];
+            }
+        }
+        // a tie goes to the smaller move
+        let score = score * (1.0 - 0.0005 * shift.abs() as f32);
+        if score > best.0 {
+            best = (score, shift);
+        }
+    }
+    best.1
+}
+
 pub fn to_db(power: f32) -> f32 {
     if power > 1e-12 {
         10.0 * power.log10()
@@ -359,6 +405,27 @@ pub fn marks(d: &[f32; CELLS], g: &[f32; CELLS], s: &[f32; CELLS], margin_db: f3
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_reference_is_laid_over_the_mix_by_its_hits() {
+        // kick (low rows) on beat 1, clap (high rows) on beat 3, a steady bed in between
+        let pattern = |late: usize| {
+            let mut x = vec![0.001f32; FCELLS];
+            for t in 0..20 {
+                for row in 0..2 {
+                    x[row * FINE + (t + late) % FINE] = 1.0;
+                }
+                for row in 5..8 {
+                    x[row * FINE + (FINE / 2 + t + late) % FINE] = 1.0;
+                }
+            }
+            x
+        };
+        let mix = pattern(0);
+        assert_eq!(match_shift(&pattern(0), &mix), 0);
+        assert_eq!(match_shift(&pattern(13), &mix), 13);
+        assert_eq!(match_shift(&pattern(FINE - 13), &mix), -13);
+    }
+
     use super::*;
 
     fn tone(hz: f32, amp: f32, n: usize) -> Vec<f32> {

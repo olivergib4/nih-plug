@@ -15,7 +15,7 @@ pub mod carve;
 pub mod giveway;
 pub mod grid;
 
-use grid::{beat_offset, coarse, lags, marks, step_at, to_db, Grid, BANDS, CELLS, COLS, FCELLS, FINE, ROW_NAMES, SILENT, SUBS};
+use grid::{beat_offset, coarse, lags, marks, match_shift, step_at, to_db, Grid, BANDS, CELLS, COLS, FCELLS, FINE, ROW_NAMES, SILENT, SUBS};
 use budget::{worth, BUSES, NB};
 use carve::{Carver, MAX_CUT_DB};
 use giveway::{GiveWay, UNSET_DB};
@@ -253,6 +253,8 @@ static BUS: Slot = Slot::new();
 static LAG: [AtomicI32; 5] = [AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0)];
 /// How many fine steps the whole picture is moved back so the drums sit on the beat lines.
 static SNAP: AtomicI32 = AtomicI32::new(0);
+/// How many fine steps the reference box is moved back so its kick sits on beat 1 too.
+static REF_SNAP: AtomicI32 = AtomicI32::new(0);
 /// The length of one bar in ms, as `f32` bits, for saying delays in ms.
 static BAR_MS: AtomicU32 = AtomicU32::new(0);
 /// The longest delay looked for, in fine steps (half a bar: about 860 ms at 140 bpm). A quarter of a bar
@@ -318,6 +320,9 @@ pub enum Look {
     Loudest,
     #[name = "Stack against the ceiling"]
     Stack,
+    /// The finished mix against the reference, spot by spot.
+    #[name = "Gap to the reference"]
+    Gap,
 }
 
 /// After how many bars the cuts repeat.
@@ -346,7 +351,7 @@ impl Bars {
 
 #[derive(Params)]
 pub struct MixBoxParams {
-    #[persist = "editor-state-3"]
+    #[persist = "editor-state-4"]
     editor_state: Arc<ViziaState>,
     #[id = "role"]
     pub role: EnumParam<Role>,
@@ -415,7 +420,7 @@ impl Default for MixBoxParams {
                 .with_value_to_string(formatters::v2s_f32_rounded(1))
         };
         MixBoxParams {
-            editor_state: ViziaState::new(|| (900, 1176)),
+            editor_state: ViziaState::new(|| (1050, 1200)),
             role: EnumParam::new("This is", Role::Drums),
             view: EnumParam::new("Show", Show::Whole),
             margin: db("Drums ahead at the hit", 10.0),
@@ -529,6 +534,20 @@ fn line_up(snap: bool, nudge: i32) {
     }
     let kick = if snap && DRUMS.seen() { beat_offset(&moved) } else { 0 };
     SNAP.store(kick - nudge * (FINE / 8) as i32, Ordering::Relaxed);
+    // the reference is laid over the finished mix by its hits (it is a whole mix: no kick to pick out)
+    let ref_late = if snap && REFERENCE.seen() && MASTER.seen() {
+        let (m, back) = (MASTER.fine(Show::Whole), SNAP.load(Ordering::Relaxed));
+        let mut mix = vec![0.0f32; FCELLS];
+        for row in 0..BANDS {
+            for t in 0..FINE {
+                mix[row * FINE + (t as i32 - back).rem_euclid(FINE as i32) as usize] = m[row * FINE + t];
+            }
+        }
+        match_shift(&REFERENCE.fine(Show::Whole), &mix)
+    } else {
+        0
+    };
+    REF_SNAP.store(ref_late, Ordering::Relaxed);
     if MASTER.seen() {
         for (k, lag_of) in [(0usize, 1usize), (1usize, 2usize)] {
             let cand = lag[lag_of] as i32 - SNAP.load(Ordering::Relaxed);
@@ -542,6 +561,23 @@ fn line_up(snap: bool, nudge: i32) {
             }
         }
     }
+}
+
+/// The finished mix against the reference: per cell, how many dB the mix is over (+) or under (-) it, both
+/// with their kick on beat 1 and each at its own level. `None` in a cell where neither plays.
+fn gap(view: Show) -> Option<([Option<f32>; CELLS], [f32; CELLS], [f32; CELLS])> {
+    if !MASTER.seen() || !REFERENCE.seen() {
+        return None;
+    }
+    let m = MASTER.power(view, -SNAP.load(Ordering::Relaxed));
+    let r = REFERENCE.power(view, -REF_SNAP.load(Ordering::Relaxed));
+    let mut out = [None; CELLS];
+    for i in 0..CELLS {
+        if m[i].max(r[i]) > 1e-5 {
+            out[i] = Some((to_db(m[i].max(1e-9)) - to_db(r[i].max(1e-9))).clamp(-24.0, 24.0));
+        }
+    }
+    Some((out, m, r))
 }
 
 /// How much quieter each cell leaves the master than the copies on the buses sent it in, in dB.
@@ -592,7 +628,7 @@ fn lost(x: f32) -> String {
 }
 
 /// The lines under the box.
-fn lines(p: &MixBoxParams, weighed: &[String]) -> [String; 11] {
+fn lines(p: &MixBoxParams, weighed: &[String]) -> [String; 12] {
     let view = p.view.value();
     let ceil = p.ceil.value();
     let shown = picture(view, ceil);
@@ -728,8 +764,15 @@ fn lines(p: &MixBoxParams, weighed: &[String]) -> [String; 11] {
                 String::from(" It all fits")
             }
         };
+        let against = match gap(view) {
+            Some((g, _, _)) => match g[hover] {
+                Some(x) => format!(" Against the reference: {x:+.1} dB"),
+                None => String::new(),
+            },
+            None => String::new(),
+        };
         format!(
-            "Under the mouse ({}, beat {} + {}/12): drums {}, growls {}, sub {}, other {} dB.{master}",
+            "Under the mouse ({}, beat {} + {}/12): drums {}, growls {}, sub {}, other {} dB.{master}{against}",
             ROW_NAMES[row],
             col / 12 + 1,
             col % 12,
@@ -761,7 +804,30 @@ fn lines(p: &MixBoxParams, weighed: &[String]) -> [String; 11] {
     };
     let part = |i: usize| weighed.get(i).cloned().unwrap_or_default();
     let clap = if part(2).is_empty() { "" } else { " More clap space: raise \"Under the hit by\" on the pre-hit dip (the line \"Before the hits\" shows where it stands)" };
-    [hit, run, lost_line, timing, part(0), part(1), format!("{}{clap}", part(2)), under, rule, carving, seen]
+    let reference_line = match gap(view) {
+        None => String::from("Against the reference: none yet. Put a copy set to Reference on a reference track, play its drop, then Hold reference"),
+        Some((_, mine, theirs)) => {
+            let (all_m, all_r): (f32, f32) = (mine.iter().sum(), theirs.iter().sum());
+            let (mut under_row, mut over_row) = ((0usize, 0.0f32), (0usize, 0.0f32));
+            for row in 0..BANDS {
+                let a: f32 = mine[row * COLS..(row + 1) * COLS].iter().sum();
+                let b: f32 = theirs[row * COLS..(row + 1) * COLS].iter().sum();
+                if a.max(b) > 0.01 * all_m.max(all_r) {
+                    let d = to_db(a.max(1e-9)) - to_db(b.max(1e-9));
+                    if d < under_row.1 {
+                        under_row = (row, d);
+                    }
+                    if d > over_row.1 {
+                        over_row = (row, d);
+                    }
+                }
+            }
+            let under = if under_row.1 < -0.05 { format!(" Furthest under: {} by {:.1} dB.", ROW_NAMES[under_row.0], -under_row.1) } else { String::from(" Under it in no row.") };
+            let over = if over_row.1 > 0.05 { format!(" Furthest over: {} by {:.1} dB", ROW_NAMES[over_row.0], over_row.1) } else { String::new() };
+            format!("Against the reference, each at its own level: the whole mix is {:+.1} dB.{under}{over}", to_db(all_m.max(1e-9)) - to_db(all_r.max(1e-9)))
+        }
+    };
+    [hit, run, lost_line, timing, part(0), part(1), format!("{}{clap}", part(2)), reference_line, under, rule, carving, seen]
 }
 
 #[derive(Lens)]
@@ -948,7 +1014,7 @@ impl View for BoxView {
         let cell = |row: usize, col: usize| (b.x + col as f32 * cw, b.y + (BANDS - 1 - row) as f32 * ch);
 
         if self.reference {
-            let r = db_of(&REFERENCE.power(view, 0));
+            let r = db_of(&REFERENCE.power(view, -REF_SNAP.load(Ordering::Relaxed)));
             for row in 0..BANDS {
                 for col in 0..COLS {
                     let a = strength(r[row * COLS + col]);
@@ -969,10 +1035,24 @@ impl View for BoxView {
             let sent = picture(view, false);
             let loss = master_loss(&sent);
             let stack = params.look.value() == Look::Stack;
+            let gaps = if params.look.value() == Look::Gap { Some(gap(view)) } else { None };
             for row in 0..BANDS {
                 for col in 0..COLS {
                     let i = row * COLS + col;
                     let (x, y) = cell(row, col);
+                    if let Some(gaps) = &gaps {
+                        // green: the mix is over the reference here; red: under it. Full colour at 9 dB
+                        if let Some((g, _, _)) = gaps {
+                            if let Some(d) = g[i] {
+                                let a = (d.abs() / 9.0).clamp(0.0, 1.0);
+                                let color = if d >= 0.0 { (0.25, 0.80, 0.50) } else { (0.95, 0.25, 0.32) };
+                                if a > 0.03 {
+                                    fill(canvas, x + 0.5, y + 0.5, cw - 1.0, ch - 1.0, vg::Color::rgbaf(color.0, color.1, color.2, a));
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     if stack {
                         // the spot is a container whose top is full scale. It is filled as far as the master
                         // lets the mix through, split by who sent how much; what the master throws away sits
@@ -1163,7 +1243,8 @@ impl Plugin for MixBox {
                     .height(Pixels(40.0));
                 Label::new(cx, "One bar. Stack: every spot is filled as far as the master lets it through, split into blue drums, green sub, orange growl, violet other.").height(Pixels(22.0));
                 Label::new(cx, "Red on top: what the master throws away there. White frame: in the drums' way at the hit. Amber frame: in the way just before it.").height(Pixels(22.0));
-                Label::new(cx, "Strip along the top: who holds the mix against the ceiling at that moment (brighter = more of the time). That is the bus to move.").height(Pixels(24.0));
+                Label::new(cx, "Strip along the top: who holds the mix against the ceiling at that moment (brighter = more of the time). That is the bus to move.").height(Pixels(22.0));
+                Label::new(cx, "Draw set to Gap: green where the finished mix is over the reference, red where it is under (full colour at 9 dB).").height(Pixels(24.0));
                 labelled_box(cx, false);
                 HStack::new(cx, |cx| {
                     Label::new(cx, "").width(Pixels(LABEL_W + 6.0));
@@ -1172,8 +1253,8 @@ impl Plugin for MixBox {
                     }
                 })
                 .height(Pixels(20.0));
-                for i in 0..11 {
-                    Label::new(cx, Data::lines.map(move |l| l.get(i).cloned().unwrap_or_default())).height(Pixels(22.0)).width(Pixels(860.0));
+                for i in 0..12 {
+                    Label::new(cx, Data::lines.map(move |l| l.get(i).cloned().unwrap_or_default())).height(Pixels(22.0)).width(Pixels(1010.0));
                 }
                 Label::new(cx, "Reference (a copy set to Reference on a reference track; play it once, then hold)").height(Pixels(24.0)).top(Pixels(8.0));
                 labelled_box(cx, true);

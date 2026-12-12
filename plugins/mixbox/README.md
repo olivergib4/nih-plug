@@ -94,3 +94,12 @@ buses up, so keep one on the master.
   track's fader and the growl + sub bus, so the growls (-3 dB group fader on distructo) and the sub went
   into the sum too hot, and 1.3.0 said the mix was at the ceiling 28% of the time against a measured 19%.
   The Bus copy now supplies both level changes.
+
+## 1.4.0: the gap to the reference
+
+- "Draw" set to Gap: every spot shows how far the finished mix is over (green) or under (red) the reference,
+  each at its own level, full colour at 9 dB. A line gives the whole mix against the reference and the
+  rows furthest under and over; pointing at a spot reads its gap.
+- The reference is laid over the mix by its hits, so a reference whose drop sits a little off the grid
+  (Creator: 62 ms early) still lines up. Switch "Kick on beat 1" off to leave both where they are.
+- The window is wider, so the long lines are no longer cut off.

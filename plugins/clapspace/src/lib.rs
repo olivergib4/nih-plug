@@ -221,6 +221,40 @@ impl Model for Data {
     }
 }
 
+/// A plain push button. The toolkit's own button kept hold of the mouse after one press (seen in Live:
+/// every later click anywhere in the window pressed it again), so this one acts on the press and holds nothing.
+struct Tap {
+    action: Box<dyn Fn(&mut EventContext)>,
+}
+
+impl Tap {
+    fn new<A, C, V>(cx: &mut Context, action: A, content: C) -> Handle<Self>
+    where
+        A: 'static + Fn(&mut EventContext),
+        C: FnOnce(&mut Context) -> Handle<V>,
+        V: 'static + View,
+    {
+        Self { action: Box::new(action) }.build(cx, move |cx| {
+            (content)(cx).hoverable(false);
+        })
+    }
+}
+
+impl View for Tap {
+    fn element(&self) -> Option<&'static str> {
+        Some("button")
+    }
+
+    fn event(&mut self, cx: &mut EventContext, event: &mut Event) {
+        event.map(|window_event, meta| {
+            if let WindowEvent::MouseDown(MouseButton::Left) = window_event {
+                (self.action)(cx);
+                meta.consume();
+            }
+        });
+    }
+}
+
 fn section(cx: &mut Context, name: &str) {
     Label::new(cx, name).class("section").height(Pixels(20.0)).top(Pixels(8.0));
 }
@@ -317,7 +351,7 @@ impl Plugin for ClapSpace {
                     });
                 });
                 HStack::new(cx, |cx| {
-                    Button::new(cx, |cx| cx.emit(Msg::More), |cx| Label::new(cx, Data::more.map(|m| if *m { "Back" } else { "More settings" })));
+                    Tap::new(cx, |cx| cx.emit(Msg::More), |cx| Label::new(cx, Data::more.map(|m| if *m { "Back" } else { "More settings" })));
                     Label::new(
                         cx,
                         Data::status.map(|s| {

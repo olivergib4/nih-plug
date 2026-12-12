@@ -1343,6 +1343,40 @@ where
     .col_between(Pixels(6.0));
 }
 
+/// A plain push button. The toolkit's own button kept hold of the mouse after one press (seen in Live:
+/// every later click anywhere in the window pressed it again), so this one acts on the press and holds nothing.
+struct Tap {
+    action: Box<dyn Fn(&mut EventContext)>,
+}
+
+impl Tap {
+    fn new<A, C, V>(cx: &mut Context, action: A, content: C) -> Handle<Self>
+    where
+        A: 'static + Fn(&mut EventContext),
+        C: FnOnce(&mut Context) -> Handle<V>,
+        V: 'static + View,
+    {
+        Self { action: Box::new(action) }.build(cx, move |cx| {
+            (content)(cx).hoverable(false);
+        })
+    }
+}
+
+impl View for Tap {
+    fn element(&self) -> Option<&'static str> {
+        Some("button")
+    }
+
+    fn event(&mut self, cx: &mut EventContext, event: &mut Event) {
+        event.map(|window_event, meta| {
+            if let WindowEvent::MouseDown(MouseButton::Left) = window_event {
+                (self.action)(cx);
+                meta.consume();
+            }
+        });
+    }
+}
+
 fn section(cx: &mut Context, name: &str) {
     Label::new(cx, name).class("section").height(Pixels(20.0)).top(Pixels(8.0));
 }
@@ -1447,17 +1481,17 @@ impl Plugin for MixBox {
                             .col_between(Pixels(20.0));
                             HStack::new(cx, |cx| {
                                 setting(cx, "Cuts repeat every", |p| &p.bars);
-                                ParamButton::new(cx, Data::params, |p| &p.cuts_on).with_label("Cuts on (this copy)").width(Pixels(170.0)).top(Pixels(3.0));
-                                Button::new(cx, |cx| cx.emit(Msg::LineUp), |cx| Label::new(cx, "Line up again")).width(Pixels(130.0)).top(Pixels(3.0));
+                                ParamTap::new(cx, Data::params, |p| &p.cuts_on).with_label("Cuts on (this copy)").width(Pixels(170.0)).top(Pixels(3.0));
+                                Tap::new(cx, |cx| cx.emit(Msg::LineUp), |cx| Label::new(cx, "Line up again")).width(Pixels(130.0)).top(Pixels(3.0));
                             })
                             .height(Pixels(30.0))
                             .col_between(Pixels(20.0));
                             HStack::new(cx, |cx| {
-                                Button::new(cx, |cx| cx.emit(Msg::ClearCuts(0)), |cx| Label::new(cx, "Clear growl cuts")).width(Pixels(150.0));
-                                Button::new(cx, |cx| cx.emit(Msg::ClearCuts(1)), |cx| Label::new(cx, "Clear sub cuts")).width(Pixels(150.0));
-                                Button::new(cx, |cx| cx.emit(Msg::ClearBoxes), |cx| Label::new(cx, "Clear all boxes")).width(Pixels(150.0));
-                                ParamButton::new(cx, Data::params, |p| &p.snap).with_label("Kick on beat 1").width(Pixels(150.0));
-                                ParamButton::new(cx, Data::params, |p| &p.ceil).with_label("After the ceiling").width(Pixels(150.0));
+                                Tap::new(cx, |cx| cx.emit(Msg::ClearCuts(0)), |cx| Label::new(cx, "Clear growl cuts")).width(Pixels(150.0));
+                                Tap::new(cx, |cx| cx.emit(Msg::ClearCuts(1)), |cx| Label::new(cx, "Clear sub cuts")).width(Pixels(150.0));
+                                Tap::new(cx, |cx| cx.emit(Msg::ClearBoxes), |cx| Label::new(cx, "Clear all boxes")).width(Pixels(150.0));
+                                ParamTap::new(cx, Data::params, |p| &p.snap).with_label("Kick on beat 1").width(Pixels(150.0));
+                                ParamTap::new(cx, Data::params, |p| &p.ceil).with_label("After the ceiling").width(Pixels(150.0));
                             })
                             .height(Pixels(30.0))
                             .top(Pixels(6.0))
@@ -1476,9 +1510,9 @@ impl Plugin for MixBox {
                 .col_between(Pixels(14.0));
                 HStack::new(cx, |cx| {
                     pick(cx, "Carve", 50.0, 190.0, |p| &p.carve);
-                    Button::new(cx, |cx| cx.emit(Msg::HoldRef), |cx| Label::new(cx, Data::ref_held.map(|h| if *h { "Release reference" } else { "Hold reference" }))).top(Pixels(3.0)).width(Pixels(150.0));
-                    ParamButton::new(cx, Data::params, |p| &p.freeze).with_label("Hold the box").width(Pixels(110.0)).top(Pixels(3.0));
-                    Button::new(cx, |cx| cx.emit(Msg::More), |cx| Label::new(cx, Data::more.map(|m| if *m { "Back" } else { "Details" }))).top(Pixels(3.0)).width(Pixels(80.0));
+                    Tap::new(cx, |cx| cx.emit(Msg::HoldRef), |cx| Label::new(cx, Data::ref_held.map(|h| if *h { "Release reference" } else { "Hold reference" }))).top(Pixels(3.0)).width(Pixels(150.0));
+                    ParamTap::new(cx, Data::params, |p| &p.freeze).with_label("Hold the box").width(Pixels(110.0)).top(Pixels(3.0));
+                    Tap::new(cx, |cx| cx.emit(Msg::More), |cx| Label::new(cx, Data::more.map(|m| if *m { "Back" } else { "Details" }))).top(Pixels(3.0)).width(Pixels(80.0));
                 })
                 .height(Pixels(30.0))
                 .top(Pixels(4.0))

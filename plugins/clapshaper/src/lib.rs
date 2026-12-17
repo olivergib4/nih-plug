@@ -27,6 +27,9 @@ pub struct ClapShaperParams {
     pub body_db: FloatParam,
     #[id = "body_side_db"]
     pub body_side_db: FloatParam,
+    /// Takes the body out of the sides: the opposite of Width, kept as its own control so sets that hold a Width keep their sound.
+    #[id = "body_narrow_db"]
+    pub body_narrow_db: FloatParam,
     #[id = "body_from"]
     pub body_from: FloatParam,
     #[id = "body_to"]
@@ -77,7 +80,8 @@ impl Default for ClapShaperParams {
             thr: db("Trigger within", 12.0, 3.0, 40.0),
             key: BoolParam::new("Trigger from sidechain", false),
             body_db: db("Body", 8.0, 0.0, 12.0),
-            body_side_db: db("Width", 0.0, -18.0, 18.0),
+            body_side_db: db("Width", 8.0, 0.0, 18.0),
+            body_narrow_db: db("Narrow", 0.0, 0.0, 18.0),
             body_from: ms("Body from", 20.0, 5.0, 100.0),
             body_to: ms("Body to", 95.0, 20.0, 300.0),
             lean_db: db("Lean", 0.0, 0.0, 6.0),
@@ -107,7 +111,7 @@ impl ClapShaperParams {
             tail_from_ms: self.tail_from.value(),
             tail_to_ms: self.tail_to.value(),
             body_db: self.body_db.value(),
-            body_side_db: self.body_side_db.value(),
+            body_side_db: self.body_side_db.value() - self.body_narrow_db.value(),
             body_from_ms: self.body_from.value(),
             body_to_ms: self.body_to.value(),
             lean_db: self.lean_db.value(),
@@ -213,7 +217,7 @@ where
         Label::new(cx, label).class("plabel").width(Pixels(130.0));
         ParamSlider::new(cx, Data::params, map).width(Pixels(200.0)).top(Stretch(1.0)).bottom(Stretch(1.0));
     })
-    .height(Pixels(48.0))
+    .height(Pixels(44.0))
     .col_between(Pixels(8.0));
 }
 
@@ -265,7 +269,7 @@ impl Plugin for ClapShaper {
             VStack::new(cx, |cx| {
                 Label::new(cx, "Clap Shaper").class("title").height(Pixels(34.0));
                 Label::new(cx, "Shapes the clap. Last on the clap's bus").class("sub").height(Pixels(22.0));
-                // one window size: "More settings" swaps the six main controls for the fine ones
+                // one window size: "More settings" swaps the seven main controls for the fine ones
                 Binding::new(cx, Data::more, |cx, more| {
                     let more = more.get(cx);
                     VStack::new(cx, |cx| {
@@ -284,7 +288,8 @@ impl Plugin for ClapShaper {
                         } else {
                             main_row(cx, "On", |p| &p.on);
                             main_row(cx, "Body", |p| &p.body_db);
-                            main_row(cx, "Width", |p| &p.body_side_db);
+                            main_row(cx, "Wider", |p| &p.body_side_db);
+                            main_row(cx, "Narrower", |p| &p.body_narrow_db);
                             main_row(cx, "Push into the clip", |p| &p.push_db);
                             main_row(cx, "Tail dip", |p| &p.tail_db);
                             main_row(cx, "Left/right split", |p| &p.tone_db);

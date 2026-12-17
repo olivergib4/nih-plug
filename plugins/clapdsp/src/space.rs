@@ -1570,6 +1570,33 @@ mod tests {
     }
 
     #[test]
+    fn width_below_zero_takes_the_body_out_of_the_sides_and_leaves_the_middle() {
+        let n = ms(900.0);
+        let at = ms(400.0);
+        let trig = clap(n, at);
+        let hit = at + ms(HIT_AFTER_TRIGGER_MS);
+        let t = tone(n, 900.0, 0.05);
+        for (width, want_side) in [(-12.0f32, -12.0f32), (-6.0, -6.0), (6.0, 6.0)] {
+            let mut sp = Space::new(SR);
+            sp.update(&SpaceSettings { role: SpaceRole::ClapTail, tail_db: 0.0, body_db: 0.0, body_side_db: width, ..Default::default() });
+            sp.reset();
+            // the trigger sits in the middle, the tone is half middle and half side
+            let (mut l, mut r): (Vec<f32>, Vec<f32>) = ((0..n).map(|i| trig[i] + t[i]).collect(), (0..n).map(|i| trig[i]).collect());
+            let (li, ri) = (l.clone(), r.clone());
+            sp.process(&mut [&mut l, &mut r], None, n);
+            undelay(&sp, &mut l, &li);
+            undelay(&sp, &mut r, &ri);
+            let (i0, i1) = (hit + ms(65.0), hit + ms(93.0));
+            let proj = |v: &[f32]| v.iter().zip(&t[i0..i1]).map(|(p, q)| p * q).sum::<f32>() / t[i0..i1].iter().map(|q| q * q).sum::<f32>();
+            let mid: Vec<f32> = (i0..i1).map(|i| 0.5 * (l[i] + r[i])).collect();
+            let side: Vec<f32> = (i0..i1).map(|i| 0.5 * (l[i] - r[i])).collect();
+            let (m, s) = (20.0 * (proj(&mid) / 0.5).abs().log10(), 20.0 * (proj(&side) / 0.5).abs().log10());
+            assert!(m.abs() < 0.25, "width {width}: middle moved {m:.2} dB");
+            assert!((s - want_side).abs() < 0.5, "width {width}: sides {s:.2} dB, wanted {want_side}");
+        }
+    }
+
+    #[test]
     fn push_raises_everything_for_the_length_of_the_body() {
         let n = ms(900.0);
         let at = ms(400.0);

@@ -77,7 +77,7 @@ impl Default for ClapShaperParams {
             thr: db("Trigger within", 12.0, 3.0, 40.0),
             key: BoolParam::new("Trigger from sidechain", false),
             body_db: db("Body", 8.0, 0.0, 12.0),
-            body_side_db: db("Width", 8.0, 0.0, 18.0),
+            body_side_db: db("Width", 0.0, -18.0, 18.0),
             body_from: ms("Body from", 20.0, 5.0, 100.0),
             body_to: ms("Body to", 95.0, 20.0, 300.0),
             lean_db: db("Lean", 0.0, 0.0, 6.0),

@@ -107,7 +107,7 @@ impl Default for ClapSpaceParams {
                 .with_step_size(1.0)
                 .with_value_to_string(formatters::v2s_f32_rounded(0)),
             depth: db("Growl duck", 24.0, 0.0, 48.0),
-            back: ms("Growls back at", 250.0, 50.0, 600.0),
+            back: ms("Growls back at", 250.0, 10.0, 600.0),
             soft1: db("Growls softer after", 0.0, 0.0, 18.0),
             soft1_to: ms("Softer until", 375.0, 100.0, 900.0),
             soft2: db("Growls then softer", 0.0, 0.0, 18.0),

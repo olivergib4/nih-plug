@@ -720,8 +720,10 @@ impl Space {
             SpaceRole::Off => 1.0,
             SpaceRole::Growls => {
                 let d = -s.depth_db.abs();
-                let r0 = s.back_ms - 0.5 * GROWL_RETURN_MS;
-                let r1 = s.back_ms + 0.5 * GROWL_RETURN_MS;
+                // a short dip (under 60 ms) comes back over half its own length, so it can end inside one hit
+                let ret = GROWL_RETURN_MS.min(0.5 * s.back_ms).max(1.0);
+                let r0 = s.back_ms - 0.5 * ret;
+                let r1 = s.back_ms + 0.5 * ret;
                 let b = s.before_ms.clamp(0.0, LOOK_MS - FADE_MS);
                 // the softer levels after the return: `a1` until `u1`, `a2` until `u2`, then full
                 let u1 = s.soft1_until_ms;
@@ -736,7 +738,7 @@ impl Space {
                 } else if t <= r0 {
                     db_to_gain(d)
                 } else if t < r1 {
-                    db_to_gain(a1 + (d - a1) * (r1 - t) / GROWL_RETURN_MS)
+                    db_to_gain(a1 + (d - a1) * (r1 - t) / ret)
                 } else if a1 == 0.0 {
                     1.0
                 } else if t <= u1 - h {

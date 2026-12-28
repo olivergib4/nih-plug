@@ -287,7 +287,6 @@ impl Front {
         let hit = self.armed && free && self.env > 1e-3 && self.env >= self.peak * 0.25;
         if hit {
             self.armed = false;
-            self.claps = self.claps.wrapping_add(1);
         }
         hit
     }
@@ -330,7 +329,16 @@ impl Front {
         let n = self.mem_p.len();
         for i in 0..len {
             if let Some(sc) = side {
-                let hit = self.clap(0.5 * (sc[0][i] + sc[1][i]) as f64);
+                // a sound on the clap's track that is nowhere near beat 3 is not a clap (a muted trigger clip, say);
+                // the window is wide, so a playhead that runs a little early or late does not matter
+                let near = beats_from_clap.map_or(true, |v| {
+                    let a = (v + i as f64 / beat).rem_euclid(4.0);
+                    a < 0.75 || a > 3.25
+                });
+                let hit = self.clap(0.5 * (sc[0][i] + sc[1][i]) as f64) && near;
+                if hit {
+                    self.claps = self.claps.wrapping_add(1);
+                }
                 self.since = if hit { Some(CLAP_LATE_MS * self.sr / 1000.0) } else { self.since.map(|v| v + 1.0) };
             } else {
                 self.since = None;
@@ -544,6 +552,32 @@ mod tests {
         assert_eq!(f.claps, 6);
         assert!(a.iter().zip(&d).all(|(x, y)| (x - y).abs() < 1e-6));
         assert!(a.iter().chain(&b).all(|v| v.is_finite() && v.abs() < 4.0));
+    }
+
+    #[test]
+    fn a_sound_away_from_beat_3_is_not_a_clap() {
+        let beat = (SR * 60.0 / 140.0) as usize;
+        let n = beat * 16;
+        let good = clap(n, beat, 2);
+        let mut stray = good.clone();
+        for i in 0..2000 {
+            stray[5000 + i] = good[2 * beat + i];
+        }
+        let go = |c: &[f32]| {
+            let mut l: Vec<f32> = noise(n).iter().map(|v| v * 0.2).collect();
+            let mut r = l.clone();
+            let mut f = Front::new(SR);
+            for a in (0..n).step_by(256) {
+                let e = (a + 256).min(n);
+                let at = a as f64 / (SR as f64 * 60.0 / 140.0) - 2.0;
+                let (x, y) = (&mut l[a..e], &mut r[a..e]);
+                f.process(&mut [x, y], Some([&c[a..e], &c[a..e]]), e - a, 140.0, Some(at), &Settings::default());
+            }
+            (l, f.claps)
+        };
+        let ((a, ca), (b, cb)) = (go(&good), go(&stray));
+        assert_eq!((ca, cb), (4, 4));
+        assert!(a == b);
     }
 
     #[test]

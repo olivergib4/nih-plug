@@ -48,3 +48,6 @@ name = "Level Match"
 
 [mixbox]
 name = "Mix Box"
+
+[growlfront]
+name = "Growl Front"

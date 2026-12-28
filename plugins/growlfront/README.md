@@ -7,4 +7,4 @@ Brings the start of each growl forward. Put it on the growl bus and set its side
 - **Lift**: turns the first 210 ms of the note up, back to normal by 320 ms.
 - **Beat 1, 2, 4**: which beats it works on, for a clap on beat 3. The clap beat is left alone, apart from Width from 200 ms after the clap.
 
-No latency. In the first bar there is no earlier growl to borrow from, so Attack does less there.
+No latency. A clap is recognised by its sound, so a kick on the same bus is ignored. Before the first clap ever heard it does nothing; after that it knows where the clap falls and works from the first beat. In the first bar there is no earlier growl to borrow from, so Attack does less there.

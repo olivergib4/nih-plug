@@ -7,9 +7,11 @@
 //!   earlier bar, kept in memory. Nothing synthetic.
 //! * Lift: turns the first part of the note up, back to normal by 320 ms.
 //!
-//! Timing: counted from the clap on the sidechain and the host tempo, so it does not depend on where the
-//! host says the playhead is. Before the first clap the playhead is used. Never acts on the clap beat,
-//! except that Width comes in 200 ms after the clap.
+//! Timing: counted from the clap on the sidechain and the host tempo. A clap is known by its sound (far more
+//! top than bottom), not by where the playhead is: a host's playhead can run early or late against the audio
+//! by more than 100 ms. Each clap also shows how far off the playhead is, and with that known the playhead is
+//! used for the stretch before the first clap. Until then nothing is done there. Never acts on the clap
+//! beat, except that Width comes in 200 ms after the clap.
 
 /// Biquad, transposed direct form 2.
 #[derive(Clone, Copy, Default)]
@@ -170,6 +172,12 @@ const OPEN: [(f64, f64); 3] = [(0.0, -3.0), (25.0, -2.0), (60.0, -1.0)];
 const BORROW_MS: f64 = 135.0;
 /// The detector fires this long after the clap's own start.
 const CLAP_LATE_MS: f64 = 2.5;
+/// A sound counts as a clap when its first 25 ms have this much more power above 2 kHz than below 130 Hz (12 dB).
+/// The plugin does nothing that early after a clap, so the wait costs nothing.
+const CHECK_MS: f64 = 25.0;
+const BRIGHTER: f64 = 16.0;
+/// And when it is louder than -50 dB there.
+const LOUD: f64 = 1e-5;
 /// Without a new clap the count runs on for this many beats, then stops.
 const RUN_ON_BEATS: f64 = 9.0;
 
@@ -208,6 +216,11 @@ pub struct Front {
     peak: f64,
     peak_rel: f64,
     armed: bool,
+    det_low: Bq,
+    /// A sound being checked: samples so far, power above 2 kHz, power below 130 Hz.
+    check: Option<(usize, f64, f64)>,
+    /// How far the playhead is from the clap, in beats; stays known when playback stops.
+    pub offset: Option<f64>,
     /// Samples since the last clap.
     since: Option<f64>,
     pub claps: u32,
@@ -251,6 +264,9 @@ impl Front {
             peak: 0.0,
             peak_rel: (-1.0 / (3.0 * sr)).exp(),
             armed: true,
+            det_low: Bq::lp(130.0, Q2, sr),
+            check: None,
+            offset: None,
             since: None,
             claps: 0,
             wet: 0.0,
@@ -266,6 +282,8 @@ impl Front {
         }
         self.lift_lp.iter_mut().for_each(Bq::clear);
         self.det.clear();
+        self.det_low.clear();
+        self.check = None;
         self.pw = [[0.0; 6]; BANDS];
         self.mem.iter_mut().for_each(|m| m.fill(0.0));
         self.mem_p.fill(0.0);
@@ -274,21 +292,26 @@ impl Front {
         (self.env, self.peak, self.armed, self.since, self.last_t) = (0.0, 0.0, true, None, 1e9);
     }
 
-    /// True when the sample is the start of a clap.
+    /// True 25 ms into a clap.
     #[inline]
     fn clap(&mut self, x: f64) -> bool {
-        let d = self.det.run(x).abs();
-        self.env = d.max(self.env * self.env_rel);
+        let h = self.det.run(x);
+        let l = self.det_low.run(x);
+        self.env = h.abs().max(self.env * self.env_rel);
         self.peak = (self.peak * self.peak_rel).max(self.env);
         if self.env < self.peak * 0.1 {
             self.armed = true;
         }
         let free = self.since.map_or(true, |s| s > 0.15 * self.sr);
-        let hit = self.armed && free && self.env > 1e-3 && self.env >= self.peak * 0.25;
-        if hit {
+        if self.check.is_none() && self.armed && free && self.env > 1e-3 && self.env >= self.peak * 0.25 {
             self.armed = false;
+            self.check = Some((0, 0.0, 0.0));
         }
-        hit
+        let Some((n, hi, lo)) = self.check else { return false };
+        let (n, hi, lo) = (n + 1, hi + h * h, lo + l * l);
+        let full = (CHECK_MS * self.sr / 1000.0) as usize;
+        self.check = if n < full { Some((n, hi, lo)) } else { None };
+        n >= full && hi > lo * BRIGHTER && hi / full as f64 > LOUD
     }
 
     /// Picks the earlier bar to borrow from at the start of a beat: the furthest of the last four that has
@@ -329,17 +352,18 @@ impl Front {
         let n = self.mem_p.len();
         for i in 0..len {
             if let Some(sc) = side {
-                // a sound on the clap's track that is nowhere near beat 3 is not a clap (a muted trigger clip, say);
-                // the window is wide, so a playhead that runs a little early or late does not matter
-                let near = beats_from_clap.map_or(true, |v| {
-                    let a = (v + i as f64 / beat).rem_euclid(4.0);
-                    a < 0.75 || a > 3.25
-                });
-                let hit = self.clap(0.5 * (sc[0][i] + sc[1][i]) as f64) && near;
+                let hit = self.clap(0.5 * (sc[0][i] + sc[1][i]) as f64);
                 if hit {
                     self.claps = self.claps.wrapping_add(1);
+                    let gone = (CLAP_LATE_MS + CHECK_MS) * self.sr / 1000.0;
+                    self.since = Some(gone);
+                    self.offset = beats_from_clap.map(|v| {
+                        let a = (v + (i as f64 - gone) / beat).rem_euclid(4.0);
+                        if a > 2.0 { a - 4.0 } else { a }
+                    });
+                } else {
+                    self.since = self.since.map(|v| v + 1.0);
                 }
-                self.since = if hit { Some(CLAP_LATE_MS * self.sr / 1000.0) } else { self.since.map(|v| v + 1.0) };
             } else {
                 self.since = None;
             }
@@ -347,7 +371,7 @@ impl Front {
             let at = match self.since {
                 Some(v) if v < RUN_ON_BEATS * beat => Some(v / beat),
                 Some(_) => None,
-                None => beats_from_clap.map(|v| v.rem_euclid(4.0) + i as f64 / beat),
+                None => beats_from_clap.zip(self.offset).map(|(v, o)| (v - o + i as f64 / beat).rem_euclid(4.0)),
             };
             let (b, t) = match at {
                 Some(a) => ((a.floor() as i64).rem_euclid(4) as usize, (a - a.floor()) * beat * per_ms),
@@ -555,29 +579,31 @@ mod tests {
     }
 
     #[test]
-    fn a_sound_away_from_beat_3_is_not_a_clap() {
+    fn a_kick_is_not_a_clap_and_a_late_playhead_does_not_matter() {
         let beat = (SR * 60.0 / 140.0) as usize;
         let n = beat * 16;
         let good = clap(n, beat, 2);
         let mut stray = good.clone();
         for i in 0..2000 {
-            stray[5000 + i] = good[2 * beat + i];
+            // a kick on beat 1: its click is bright, its body is far louder
+            stray[i] = 0.3 * good[2 * beat + i] + 0.9 * (i as f32 * 0.0078).sin();
         }
-        let go = |c: &[f32]| {
+        let go = |c: &[f32], late: f64| {
             let mut l: Vec<f32> = noise(n).iter().map(|v| v * 0.2).collect();
             let mut r = l.clone();
             let mut f = Front::new(SR);
             for a in (0..n).step_by(256) {
                 let e = (a + 256).min(n);
-                let at = a as f64 / (SR as f64 * 60.0 / 140.0) - 2.0;
+                let at = a as f64 / (SR as f64 * 60.0 / 140.0) - 2.0 + late;
                 let (x, y) = (&mut l[a..e], &mut r[a..e]);
                 f.process(&mut [x, y], Some([&c[a..e], &c[a..e]]), e - a, 140.0, Some(at), &Settings::default());
             }
-            (l, f.claps)
+            (l, f.claps, f.offset.unwrap())
         };
-        let ((a, ca), (b, cb)) = (go(&good), go(&stray));
-        assert_eq!((ca, cb), (4, 4));
-        assert!(a == b);
+        let ((a, ca, oa), (b, cb, _), (d, cd, od)) = (go(&good, 0.0), go(&stray, 0.0), go(&good, -0.7));
+        assert_eq!((ca, cb, cd), (4, 4, 4));
+        assert!(oa.abs() < 0.02 && (od + 0.7).abs() < 0.02, "{oa} {od}");
+        assert!(a == b && a == d);
     }
 
     #[test]

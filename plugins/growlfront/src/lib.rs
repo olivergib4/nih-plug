@@ -16,6 +16,10 @@ use std::time::Duration;
 pub struct GrowlFrontParams {
     #[persist = "editor-state-1"]
     editor_state: Arc<ViziaState>,
+    /// How far the host's playhead is from the claps, in beats, so the first beats of a drop are right
+    /// from the start; `UNKNOWN` until a clap was heard.
+    #[persist = "playhead-offset"]
+    offset: Arc<AtomicF32>,
     #[id = "on"]
     pub on: BoolParam,
     #[id = "width"]
@@ -33,6 +37,8 @@ pub struct GrowlFrontParams {
     pub beat2: BoolParam,
 }
 
+const UNKNOWN: f32 = 99.0;
+
 fn percent(name: &str, default: f32) -> FloatParam {
     FloatParam::new(name, default, FloatRange::Linear { min: 0.0, max: 100.0 })
         .with_unit(" %")
@@ -44,6 +50,7 @@ impl Default for GrowlFrontParams {
     fn default() -> Self {
         GrowlFrontParams {
             editor_state: ViziaState::new(|| (380, 300)),
+            offset: Arc::new(AtomicF32::new(UNKNOWN)),
             on: BoolParam::new("On", true),
             width: percent("Width", 100.0),
             attack: percent("Attack", 100.0),
@@ -217,12 +224,19 @@ impl Plugin for GrowlFront {
             return ProcessStatus::Normal;
         }
         let t = context.transport();
+        if front.offset.is_none() {
+            let v = self.params.offset.load(Ordering::Relaxed);
+            front.offset = (v.abs() <= 2.0).then_some(v as f64);
+        }
         let tempo = t.tempo.unwrap_or(140.0);
         // beats since a clap on beat 3, for the stretch before the first clap is heard
         let from_clap = if t.playing { t.pos_beats().map(|p| p - 2.0) } else { None };
         let side = aux.inputs.first().map(|b| b.as_slice_immutable()).filter(|sc| !sc.is_empty() && sc[0].len() >= len);
         let sc: Option<[&[f32]; 2]> = side.map(|sc| [&sc[0][..len], &sc[if sc.len() > 1 { 1 } else { 0 }][..len]]);
         front.process(buffer.as_slice(), sc, len, tempo, from_clap, &self.params.settings());
+        if let Some(v) = front.offset {
+            self.params.offset.store(v as f32, Ordering::Relaxed);
+        }
         self.status.claps.store(front.claps, Ordering::Relaxed);
         ProcessStatus::Normal
     }

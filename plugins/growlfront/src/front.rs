@@ -10,7 +10,7 @@
 //! Timing: counted from the clap on the sidechain and the host tempo. A clap is known by its sound (far more
 //! top than bottom), not by where the playhead is: a host's playhead can run early or late against the audio
 //! by more than 100 ms. Each clap also shows how far off the playhead is, and with that known the playhead is
-//! used for the stretch before the first clap. Until then nothing is done there. Never acts on the clap
+//! used wherever no clap has played for a while, such as the first beats of a drop. Until then nothing is done there. Never acts on the clap
 //! beat, except that Width comes in 200 ms after the clap.
 
 /// Biquad, transposed direct form 2.
@@ -178,7 +178,7 @@ const CHECK_MS: f64 = 25.0;
 const BRIGHTER: f64 = 16.0;
 /// And when it is louder than -50 dB there.
 const LOUD: f64 = 1e-5;
-/// Without a new clap the count runs on for this many beats, then stops.
+/// Without a new clap the count runs on for this many beats, then the playhead takes over.
 const RUN_ON_BEATS: f64 = 9.0;
 
 pub struct Front {
@@ -370,8 +370,7 @@ impl Front {
             // where in the beat this sample is: b = 0 on the clap beat, then 1, 2, 3
             let at = match self.since {
                 Some(v) if v < RUN_ON_BEATS * beat => Some(v / beat),
-                Some(_) => None,
-                None => beats_from_clap.zip(self.offset).map(|(v, o)| (v - o + i as f64 / beat).rem_euclid(4.0)),
+                _ => beats_from_clap.zip(self.offset).map(|(v, o)| (v - o + i as f64 / beat).rem_euclid(4.0)),
             };
             let (b, t) = match at {
                 Some(a) => ((a.floor() as i64).rem_euclid(4) as usize, (a - a.floor()) * beat * per_ms),
@@ -604,6 +603,39 @@ mod tests {
         assert_eq!((ca, cb, cd), (4, 4, 4));
         assert!(oa.abs() < 0.02 && (od + 0.7).abs() < 0.02, "{oa} {od}");
         assert!(a == b && a == d);
+    }
+
+    #[test]
+    fn the_start_of_a_drop_is_done_once_the_offset_is_known() {
+        let beat = (SR * 60.0 / 140.0) as usize;
+        // claps on beat 3 of bars 1 and 2, then a break, then a growl alone on beat 1 of bar 7
+        let n = beat * 28;
+        let mut c = clap(n, beat, 2);
+        c[beat * 8..].fill(0.0);
+        let go = |offset: Option<f64>, c: &[f32]| {
+            let mut l: Vec<f32> = noise(n).iter().map(|v| v * 0.2).collect();
+            let l0 = l.clone();
+            let mut r = l.clone();
+            let mut f = Front::new(SR);
+            f.offset = offset;
+            for a in (0..n).step_by(256) {
+                let e = (a + 256).min(n);
+                let at = a as f64 / (SR as f64 * 60.0 / 140.0) - 2.0 - 0.7;
+                let (x, y) = (&mut l[a..e], &mut r[a..e]);
+                f.process(&mut [x, y], Some([&c[a..e], &c[a..e]]), e - a, 140.0, Some(at), &Settings::default());
+            }
+            let lift = |b: usize| {
+                let w = b * beat + 1000..b * beat + 5000;
+                (l[w.clone()].iter().map(|v| v * v).sum::<f32>() / l0[w].iter().map(|v| v * v).sum::<f32>()).sqrt()
+            };
+            (lift(24), lift(26))
+        };
+        let quiet = vec![0.0; n];
+        let (a, b) = go(None, &c);
+        assert!(a > 1.2 && (b - 1.0).abs() < 0.01, "{a} {b}");
+        let (a, b) = go(Some(-0.7), &quiet);
+        assert!(a > 1.2 && (b - 1.0).abs() < 0.01, "{a} {b}");
+        assert!((go(None, &quiet).0 - 1.0).abs() < 1e-6);
     }
 
     #[test]

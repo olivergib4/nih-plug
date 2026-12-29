@@ -7,7 +7,7 @@ use nih_plug_vizia::vizia::prelude::*;
 use nih_plug_vizia::widgets::*;
 use nih_plug_vizia::{assets, create_vizia_editor, ViziaState, ViziaTheming};
 use std::num::NonZeroU32;
-use std::sync::atomic::{Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use width::Width;
@@ -38,6 +38,7 @@ impl Default for MaxWidthParams {
 const SILENT: f32 = -999.0;
 
 pub struct Status {
+    on: AtomicBool,
     width: AtomicF32,
     cut: AtomicF32,
 }
@@ -50,19 +51,21 @@ pub struct MaxWidth {
 
 impl Default for MaxWidth {
     fn default() -> Self {
-        let status = Status { width: AtomicF32::new(SILENT), cut: AtomicF32::new(0.0) };
+        let status = Status { on: AtomicBool::new(true), width: AtomicF32::new(SILENT), cut: AtomicF32::new(0.0) };
         MaxWidth { params: Arc::new(MaxWidthParams::default()), status: Arc::new(status), width: None }
     }
 }
 
 fn line(s: &Status) -> String {
     let (w, c) = (s.width.load(Ordering::Relaxed), s.cut.load(Ordering::Relaxed));
-    if w <= SILENT {
+    if !s.on.load(Ordering::Relaxed) {
+        String::from("Off")
+    } else if w <= SILENT {
         String::from("Nothing playing")
     } else if w > 6.0 {
         String::from("Almost no centre: this will be very quiet in mono")
     } else if c < 0.1 {
-        format!("Coming in at {w:.0} dB, inside the limit")
+        format!("Coming in at {w:.0} dB, nothing to do")
     } else {
         format!("Coming in at {w:.0} dB, sides turned down {c:.1} dB")
     }
@@ -170,11 +173,14 @@ impl Plugin for MaxWidth {
         if let Some(w) = &mut self.width {
             w.reset();
         }
+        self.status.width.store(SILENT, Ordering::Relaxed);
+        self.status.cut.store(0.0, Ordering::Relaxed);
     }
 
     fn process(&mut self, buffer: &mut Buffer, _aux: &mut AuxiliaryBuffers, _context: &mut impl ProcessContext<Self>) -> ProcessStatus {
         if let (Some(w), [l, r]) = (&mut self.width, buffer.as_slice()) {
             w.process(l, r, self.params.on.value(), self.params.limit.value());
+            self.status.on.store(self.params.on.value(), Ordering::Relaxed);
             self.status.width.store(w.width_db().unwrap_or(SILENT), Ordering::Relaxed);
             self.status.cut.store(w.cut_db(), Ordering::Relaxed);
         }

@@ -3,10 +3,13 @@
 const DETECT_HZ: f64 = 150.0;
 const POWER_MS: f64 = 30.0;
 const SMOOTH_MS: f64 = 20.0;
-/// The side is never cut by more than this (power), and never past the point where 4.5 dB of the sound is gone.
+/// The target never asks for more side cut than this (power), or for more than 4.5 dB of the sound to go. Smoothing
+/// means a sudden change can pass either for a moment.
 const MAX_CUT: f64 = 0.125_892_541_179_416_73; // -9 dB
 const KEEP: f64 = 0.354_813_389_233_575_4; // -4.5 dB
 const QUIET: f64 = 1e-10;
+/// Switched off, the cut that is left fades out in at most this long. After that the samples are untouched.
+const OFF_MS: f64 = 5.0;
 
 #[derive(Default, Clone, Copy)]
 struct HighPass {
@@ -36,6 +39,7 @@ pub struct Width {
     gain: f64,
     power_k: f64,
     gain_k: f64,
+    off_step: f64,
     fs: f64,
 }
 
@@ -43,7 +47,7 @@ impl Width {
     pub fn new(fs: f32) -> Self {
         let fs = fs as f64;
         let k = |ms: f64| (-1000.0 / (ms * fs)).exp();
-        Width { hp: [HighPass::new(fs); 2], power: [0.0; 2], gain: 1.0, power_k: k(POWER_MS), gain_k: k(SMOOTH_MS), fs }
+        Width { hp: [HighPass::new(fs); 2], power: [0.0; 2], gain: 1.0, power_k: k(POWER_MS), gain_k: k(SMOOTH_MS), off_step: 1000.0 / (OFF_MS * fs), fs }
     }
 
     pub fn reset(&mut self) {
@@ -64,6 +68,7 @@ impl Width {
             let (a, b) = (*l as f64, *r as f64);
             if !(a.is_finite() && b.is_finite()) {
                 self.reset();
+                (*l, *r) = (0.0, 0.0);
                 continue;
             }
             let (mid, side) = ((a + b) * 0.5, (a - b) * 0.5);
@@ -72,7 +77,7 @@ impl Width {
                 self.power[i] = h * h + self.power_k * (self.power[i] - h * h);
             }
             let want = if on { Self::target(self.power[0], self.power[1], limit).sqrt() } else { 1.0 };
-            self.gain = want + self.gain_k * (self.gain - want);
+            self.gain = if on { want + self.gain_k * (self.gain - want) } else { (self.gain + self.off_step).min(1.0) };
             if self.gain > 0.999_99 {
                 if want == 1.0 {
                     self.gain = 1.0;
@@ -165,9 +170,30 @@ mod tests {
         assert_eq!(run(1), run(20000));
         assert_eq!(run(64), run(333));
         let mut w = Width::new(44100.0);
-        w.process(&mut [f32::NAN], &mut [0.0], true, -6.0);
+        let (mut a, mut b) = ([f32::NAN], [0.5]);
+        w.process(&mut a, &mut b, true, -6.0);
+        assert_eq!((a[0], b[0]), (0.0, 0.0));
         let (mut l, mut r) = (l0.clone(), r0.clone());
         w.process(&mut l, &mut r, true, -6.0);
         assert!(l.iter().chain(&r).all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn switching_off_lets_go_in_5_ms_without_a_jump() {
+        for fs in [44100.0f32, 48000.0, 96000.0] {
+            let n = fs as usize;
+            let x: Vec<f32> = (0..2 * n).map(|i| (i as f32 * 1000.0 * std::f32::consts::TAU / fs).sin() * 0.5).collect();
+            let (mut l, mut r) = (x.clone(), vec![0.0; 2 * n]);
+            let mut w = Width::new(fs);
+            w.process(&mut l[..n], &mut r[..n], true, -6.0);
+            assert!(w.cut_db() > 5.0);
+            w.process(&mut l[n..], &mut r[n..], false, -6.0);
+            let end = n + (fs * 0.005) as usize + 2;
+            assert!(l[end..].iter().zip(&x[end..]).all(|(a, b)| a.to_bits() == b.to_bits()) && r[end..].iter().all(|v| *v == 0.0));
+            assert_eq!(w.cut_db(), 0.0);
+            // no step between samples bigger than the tone itself makes
+            let step = |v: &[f32]| v.windows(2).map(|p| (p[1] - p[0]).abs()).fold(0.0, f32::max);
+            assert!(step(&l[n - 50..end + 50]) <= step(&x) * 1.05 && step(&r[n - 50..end + 50]) <= step(&x));
+        }
     }
 }

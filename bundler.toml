@@ -51,3 +51,6 @@ name = "Mix Box"
 
 [growlfront]
 name = "Growl Front"
+
+[maxwidth]
+name = "Max Width"

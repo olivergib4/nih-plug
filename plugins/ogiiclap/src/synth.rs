@@ -11,6 +11,8 @@ const CRACK: Points = &[(0., -100.), (9.7, -85.), (10.05, 1.), (13., 1.), (16., 
 const CORE: Points = &[(0., -100.), (9.5, -85.), (10.55, -13.), (20., -10.), (46., -6.), (76., -6.), (111., -8.), (142., -7.), (164., -8.), (190., -9.), (236., -13.), (267., -21.), (305., -34.), (351., -100.)];
 const AIR: Points = &[(0., -100.), (9.85, -85.), (10.25, -6.), (17., -9.), (22., -8.), (40., -9.), (66., -10.), (112., -14.), (155., -18.), (190., -21.), (230., -30.), (270., -41.), (340., -90.)];
 const WIDTH: Points = &[(10., 0.32), (15., 0.39), (23., 0.55), (35., 0.69), (65., 0.79), (120., 0.98), (160., 0.99), (245., 0.77)];
+/// How much of the hit width control applies: all of it at the slap, none by the body.
+const HIT: Points = &[(0., 1.), (12., 1.), (16., 0.55), (24., 0.4), (34., 0.)];
 const RIDE: Points = &[(0., 20.5), (12., 20.5), (17., 18.3), (24., 16.8), (35., 15.7), (65., 14.8), (100., 14.4), (128., 14.2), (160., 14.5), (191., 15.2), (230., 13.7), (260., 12.4), (290., 7.), (336., -18.), (350., -100.)];
 const HZ: Points = &[(0., 13400.), (0.45, 12800.), (1.2, 6150.), (2.4, 2900.), (3.45, 1390.), (4.8, 730.), (7., 505.), (9.9, 362.), (12.5, 235.), (19., 159.), (31., 94.), (48., 54.), (70., 48.), (145., 46.)];
 const SINE: Points = &[(0., 15.), (2., 13.5), (7., 11.), (10., 9.), (10.7, -4.), (15., -3.), (21., 2.4), (27., -0.2), (38., -1.), (55., 1.1), (70., 3.1), (100., 4.3), (116., 3.4), (136., -3.5), (159., -10.), (175., -26.), (186., -100.)];
@@ -117,11 +119,13 @@ pub struct Controls {
     pub ott: f64,
     pub tail: f64,
     pub width: f64,
+    /// Width of the first moment of the slap only, on top of `width`.
+    pub hit_width: f64,
 }
 
 impl Default for Controls {
     fn default() -> Self {
-        Controls { tick_db: 0., thump_db: 0., highs_db: 0., ott: 1., tail: 1., width: 1. }
+        Controls { tick_db: 0., thump_db: 0., highs_db: 0., ott: 1., tail: 1., width: 1., hit_width: 1. }
     }
 }
 
@@ -238,7 +242,8 @@ impl Synth {
         let air = self.air_lp.run([air[0] * g_air, air[1] * g_air]);
         let x = [0, 1].map(|c| crack[c] * g_crack + core[c] * g_core + air[c]);
         let mid = 0.5 * (x[0] + x[1]);
-        let w = at(WIDTH, t) * self.c.width;
+        let front = at(HIT, real);
+        let w = at(WIDTH, t) * self.c.width * (1. + (self.c.hit_width - 1.) * front);
         let x = x.map(|v| (mid + (v - mid) * w) * 0.36);
 
         let lo = two(&mut self.lo, x);
@@ -299,7 +304,7 @@ mod tests {
     fn it_ends_and_stays_finite_at_every_setting() {
         for sr in [44100., 48000., 96000., 192000.] {
             for tail in [0.4, 1., TAIL_MAX] {
-                let v = hit(sr, Controls { tick_db: 6., thump_db: 6., highs_db: 6., ott: 1.5, tail, width: 1.3 });
+                let v = hit(sr, Controls { tick_db: 6., thump_db: 6., highs_db: 6., ott: 1.5, tail, width: 1.3, hit_width: 1.3 });
                 assert!(v.iter().flatten().all(|x| x.is_finite() && x.abs() <= 1.3601));
                 let ms = v.len() as f64 * 1000. / sr;
                 assert!((ms - (40. + 314. * tail)).abs() < 2., "{ms}");
@@ -317,6 +322,16 @@ mod tests {
             let d = part(48000., a, b) - part(44100., a, b);
             assert!(d.abs() < 1., "{a} {d}");
         }
+    }
+
+    #[test]
+    fn hit_width_only_changes_the_front() {
+        let a = hit(44100., Controls::default());
+        let b = hit(44100., Controls { hit_width: 0.5, ..Default::default() });
+        let side = |v: &[[f64; 2]], from: usize, to: usize| 10. * (v[from..to].iter().map(|x| (x[0] - x[1]).powi(2)).sum::<f64>()).log10();
+        assert!(side(&b, 450, 700) < side(&a, 450, 700) - 2.);
+        // The dynamics take a moment to forget, then it is the same clap.
+        assert!((side(&b, 4000, 8000) - side(&a, 4000, 8000)).abs() < 0.2);
     }
 
     #[test]

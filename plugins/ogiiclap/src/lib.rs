@@ -26,6 +26,8 @@ pub struct OgiiClapParams {
     pub tail: FloatParam,
     #[id = "width"]
     pub width: FloatParam,
+    #[id = "hitwidth"]
+    pub hit_width: FloatParam,
     #[id = "level"]
     pub level: FloatParam,
 }
@@ -47,13 +49,14 @@ fn percent(name: &str, min: f32, max: f32) -> FloatParam {
 impl Default for OgiiClapParams {
     fn default() -> Self {
         OgiiClapParams {
-            editor_state: ViziaState::new(|| (380, 300)),
+            editor_state: ViziaState::new(|| (380, 324)),
             tick: decibels("Tick", -12.0, 6.0),
             thump: decibels("Thump", -12.0, 6.0),
             highs: decibels("Highs", -12.0, 6.0),
             ott: percent("OTT", 0.0, 150.0),
             tail: percent("Tail", 40.0, TAIL_MAX as f32 * 100.0),
             width: percent("Width", 0.0, 130.0),
+            hit_width: percent("Hit width", 0.0, 130.0),
             level: decibels("Level", -24.0, 6.0).with_smoother(SmoothingStyle::Linear(10.0)),
         }
     }
@@ -68,6 +71,7 @@ impl OgiiClapParams {
             ott: self.ott.value() as f64 / 100.0,
             tail: self.tail.value() as f64 / 100.0,
             width: self.width.value() as f64 / 100.0,
+            hit_width: self.hit_width.value() as f64 / 100.0,
         }
     }
 }
@@ -146,6 +150,7 @@ impl Plugin for OgiiClap {
                 row(cx, "OTT", |p| &p.ott);
                 row(cx, "Tail", |p| &p.tail);
                 row(cx, "Width", |p| &p.width);
+                row(cx, "Hit width", |p| &p.hit_width);
                 row(cx, "Level", |p| &p.level);
             })
             .class("root")

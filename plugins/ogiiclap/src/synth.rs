@@ -13,6 +13,11 @@ const AIR: Points = &[(0., -100.), (9.85, -85.), (10.25, -6.), (17., -9.), (22.,
 const WIDTH: Points = &[(10., 0.32), (15., 0.39), (23., 0.55), (35., 0.69), (65., 0.79), (120., 0.98), (160., 0.99), (245., 0.77)];
 /// How much of the hit width control applies: all of it at the slap, none by the body.
 const HIT: Points = &[(0., 1.), (12., 1.), (16., 0.55), (24., 0.4), (34., 0.)];
+/// Where the kick control lifts the thump, and where it holds the noise back.
+const PUNCH: Points = &[(0., 0.), (10.4, 0.), (13., 1.), (24., 1.), (31., 0.45), (46., 0.45), (62., 0.)];
+const ROOM: Points = &[(0., 0.), (11., 0.), (14., 1.), (45., 1.), (75., 0.25), (170., 0.25), (190., 0.)];
+const THUMP_UP_DB: f64 = 2.;
+const NOISE_BACK_DB: f64 = 3.;
 const RIDE: Points = &[(0., 20.5), (12., 20.5), (17., 18.3), (24., 16.8), (35., 15.7), (65., 14.8), (100., 14.4), (128., 14.2), (160., 14.5), (191., 15.2), (230., 13.7), (260., 12.4), (290., 7.), (336., -18.), (350., -100.)];
 const HZ: Points = &[(0., 13400.), (0.45, 12800.), (1.2, 6150.), (2.4, 2900.), (3.45, 1390.), (4.8, 730.), (7., 505.), (9.9, 362.), (12.5, 235.), (19., 159.), (31., 94.), (48., 54.), (70., 48.), (145., 46.)];
 const SINE: Points = &[(0., 15.), (2., 13.5), (7., 11.), (10., 9.), (10.7, -4.), (15., -3.), (21., 2.4), (27., -0.2), (38., -1.), (55., 1.1), (70., 3.1), (100., 4.3), (116., 3.4), (136., -3.5), (159., -10.), (175., -26.), (186., -100.)];
@@ -121,11 +126,14 @@ pub struct Controls {
     pub width: f64,
     /// Width of the first moment of the slap only, on top of `width`.
     pub hit_width: f64,
+    /// How far the noise steps back after the first moment of the slap while the thump comes up.
+    /// 0 is the original design, 1 is the balance Ollie picked.
+    pub kick: f64,
 }
 
 impl Default for Controls {
     fn default() -> Self {
-        Controls { tick_db: 0., thump_db: 0., highs_db: 0., ott: 1., tail: 1., width: 1., hit_width: 1. }
+        Controls { tick_db: 0., thump_db: 0., highs_db: 0., ott: 1., tail: 1., width: 1., hit_width: 1., kick: 0. }
     }
 }
 
@@ -268,11 +276,14 @@ impl Synth {
 
         let mix = ((real - 10.2) / 5.8).clamp(0., 1.);
         let sine_gain = db(self.c.tick_db) * (1. - mix) + db(self.c.thump_db) * mix;
-        let sine = (2. * PI * self.phase).sin() * db(at(SINE, t)) * sine_gain;
+        let sine = (2. * PI * self.phase).sin() * db(at(SINE, t) + THUMP_UP_DB * self.c.kick * at(PUNCH, real)) * sine_gain;
+        let ride = ride * db(-NOISE_BACK_DB * self.c.kick * at(ROOM, real));
         // The pitch keeps its own time, the tail control does not bend it.
         self.phase = (self.phase + at_log(HZ, real) / self.sr).fract();
         self.n += 1;
-        slap.map(|v| 1.36 * ((v * ride + sine) / 1.05).tanh() * gate)
+        [0, 1].map(|c| {
+            1.36 * ((slap[c] * ride + sine) / 1.05).tanh() * gate
+        })
     }
 }
 
@@ -304,7 +315,7 @@ mod tests {
     fn it_ends_and_stays_finite_at_every_setting() {
         for sr in [44100., 48000., 96000., 192000.] {
             for tail in [0.4, 1., TAIL_MAX] {
-                let v = hit(sr, Controls { tick_db: 6., thump_db: 6., highs_db: 6., ott: 1.5, tail, width: 1.3, hit_width: 1.3 });
+                let v = hit(sr, Controls { tick_db: 6., thump_db: 6., highs_db: 6., ott: 1.5, tail, width: 1.3, hit_width: 1.3, kick: 2. });
                 assert!(v.iter().flatten().all(|x| x.is_finite() && x.abs() <= 1.3601));
                 let ms = v.len() as f64 * 1000. / sr;
                 assert!((ms - (40. + 314. * tail)).abs() < 2., "{ms}");
@@ -332,6 +343,15 @@ mod tests {
         assert!(side(&b, 450, 700) < side(&a, 450, 700) - 2.);
         // The dynamics take a moment to forget, then it is the same clap.
         assert!((side(&b, 4000, 8000) - side(&a, 4000, 8000)).abs() < 0.2);
+    }
+
+    #[test]
+    fn kick_leaves_the_tick_and_the_end_alone() {
+        let a = hit(44100., Controls::default());
+        let b = hit(44100., Controls { kick: 1., ..Default::default() });
+        assert_eq!(a[..450], b[..450]);
+        assert_eq!(a[8400..], b[8400..]);
+        assert!(a[500..8000] != b[500..8000]);
     }
 
     #[test]

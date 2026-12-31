@@ -56,4 +56,4 @@ jobs:
         # Don't use --all-features as that will enable a whole bunch of
         # conflicting iced features. `--locked` ensures that the lockfile is up
         # to date. We only really need this in one of the builds.
-        run: cargo test --locked -p onsetguard -p maxwidth --release
+        run: cargo test --locked -p onsetguard -p maxwidth -p ogiiclap --release

@@ -49,6 +49,7 @@ members = [
   "plugins/clapspace",
   "plugins/growlfront",
   "plugins/maxwidth",
+  "plugins/ogiiclap",
   "plugins/budget",
   "plugins/levelmatch",
   "plugins/mixbox",

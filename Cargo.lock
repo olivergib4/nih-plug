@@ -4226,6 +4226,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ogiiclap"
+version = "1.0.0"
+dependencies = [
+ "nih_plug",
+ "nih_plug_vizia",
+]
+
+[[package]]
 name = "once_cell"
 version = "1.21.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

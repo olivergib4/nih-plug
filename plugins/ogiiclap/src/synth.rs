@@ -23,6 +23,20 @@ const ZAP: Points = &[(0., 0.), (3.5, 0.), (4.5, 1.), (9.8, 1.), (10.05, 0.)];
 const ZAP_DRIVE: f64 = 4.;
 /// Peak of the tone there at the default settings.
 const ZAP_PEAK: f64 = 1.3594023886615072;
+/// The snap control: the finished hit above the thump split into six bands, each with its own gain over time, so the body holds
+/// for about 120 ms and then lets go, highs first. Band edges in Hz, times in ms, gains in dB.
+const SNAP_HZ: [f64; 6] = [170., 700., 1100., 1700., 3000., 6000.];
+const SNAP_MS: [f64; 13] = [0., 10.3, 12.75, 20., 32.5, 50., 70., 90., 110., 130., 155., 195., 260.];
+const SNAP_DB: [[f64; 11]; 6] = [
+    [3., 3., 3., 3., -2.912, -4.688, -11.133, -5.318, -4.082, -4.275, 3.],
+    [7., 7., 7., 7., 7., 6.277, 1.682, -11.19, -23.531, -16.097, -14.253],
+    [1.159, 7., 7., 7., 4.779, 0.425, -1.426, -12.152, -21.053, -26., -9.581],
+    [-18.28, -8.028, 0.711, -5.478, 7., 7., 7., -0.874, -8.705, -13.696, -9.315],
+    [-2.202, -2.309, -0.078, 1.921, -3.122, -6.842, -10.652, -11.391, -20.608, -24.713, 1.285],
+    [7., -0.536, 5.871, 1.639, -0.879, -11.873, -15.584, -16.131, -26., -26., -0.91],
+];
+/// Silence around the hit while it is filtered, so the filters can ring out.
+const SNAP_PAD_MS: f64 = 46.;
 const THUMP_UP_DB: f64 = 2.;
 const NOISE_BACK_DB: f64 = 3.;
 const RIDE: Points = &[(0., 20.5), (12., 20.5), (17., 18.3), (24., 16.8), (35., 15.7), (65., 14.8), (100., 14.4), (128., 14.2), (160., 14.5), (191., 15.2), (230., 13.7), (260., 12.4), (290., 7.), (336., -18.), (350., -100.)];
@@ -140,11 +154,13 @@ pub struct Controls {
     pub dip: f64,
     /// How square the end of the falling tone is, 0 to 1.
     pub zap: f64,
+    /// How far the crash follows the snap shape, 1 is the one from the listening tests.
+    pub snap: f64,
 }
 
 impl Default for Controls {
     fn default() -> Self {
-        Controls { tick_db: 0., thump_db: 0., highs_db: 0., ott: 1., tail: 1., width: 1., hit_width: 1., kick: 0., dip: 0., zap: 0. }
+        Controls { tick_db: 0., thump_db: 0., highs_db: 0., ott: 1., tail: 1., width: 1., hit_width: 1., kick: 0., dip: 0., zap: 0., snap: 0. }
     }
 }
 
@@ -163,10 +179,24 @@ pub struct Synth {
     power: [f64; 3],
     rate: [[f64; 2]; 3],
     bells: [Biquad; 5],
+    /// The finished hit when snap is on, the controls it belongs to, and working space.
+    shaped: Vec<[f64; 2]>,
+    shaped_len: usize,
+    shaped_for: Option<Controls>,
+    work: [Vec<[f64; 2]>; 3],
     phase: f64,
     c: Controls,
     n: usize,
     playing: bool,
+}
+
+fn snap_at(band: &[f64; 11], ms: f64) -> f64 {
+    let point = |k: usize| if k < 2 { 0. } else { band[k - 2] };
+    let i = SNAP_MS.iter().rposition(|&t| t <= ms).unwrap_or(0);
+    if i + 1 == SNAP_MS.len() {
+        return point(i);
+    }
+    point(i) + (point(i + 1) - point(i)) * (ms - SNAP_MS[i]) / (SNAP_MS[i + 1] - SNAP_MS[i])
 }
 
 fn two(f: &mut [Biquad; 2], x: [f64; 2]) -> [f64; 2] {
@@ -213,6 +243,10 @@ impl Synth {
             power: [0.; 3],
             rate: DYNAMICS.map(|d| [d[4], d[5]].map(|ms| 1. - (-1000. / (sr * ms)).exp())),
             bells: BELLS.map(|(hz, q, g)| Biquad::bell(hz, q, g, sr)),
+            shaped: vec![[0.; 2]; longest],
+            shaped_len: 0,
+            shaped_for: None,
+            work: std::array::from_fn(|_| vec![[0.; 2]; longest + 2 * (SNAP_PAD_MS * sr / 1000.) as usize + 2]),
             phase: 0.,
             c: Controls::default(),
             n: 0,
@@ -223,6 +257,7 @@ impl Synth {
     /// Every note starts from the same state, so every hit is identical.
     pub fn start(&mut self, c: Controls) {
         self.stop();
+        self.prepare(c);
         self.c = c;
         self.playing = true;
     }
@@ -243,7 +278,63 @@ impl Synth {
         self.playing
     }
 
+    /// Works out the shaped hit when the controls have changed. Does not allocate. Call it at the start of
+    /// a block, so it is ready before the note.
+    pub fn prepare(&mut self, c: Controls) {
+        if c.snap == 0. || self.shaped_for == Some(c) || self.playing {
+            return;
+        }
+        self.c = c;
+        self.playing = true;
+        let mut len = 0;
+        while self.playing && len < self.shaped.len() {
+            self.shaped[len] = self.raw();
+            len += 1;
+        }
+        self.stop();
+        let pad = (SNAP_PAD_MS * self.sr / 1000.) as usize;
+        let total = len + 2 * pad;
+        let first = (10.3 * self.sr / 1000.) as usize;
+        let [input, below, upto] = &mut self.work;
+        input[..total].fill([0.; 2]);
+        input[pad..pad + len].copy_from_slice(&self.shaped[..len]);
+        for b in 0..7 {
+            upto[..total].copy_from_slice(&input[..total]);
+            if b < 6 {
+                let mut f = [Biquad::first(SNAP_HZ[b], self.sr, false), Biquad::pass(SNAP_HZ[b], 1., self.sr, false)];
+                // Forwards and backwards, so the bands stay in time with each other.
+                upto[..total].iter_mut().for_each(|x| *x = f.iter_mut().fold(*x, |v, s| s.run(v)));
+                f.iter_mut().for_each(Biquad::clear);
+                upto[..total].iter_mut().rev().for_each(|x| *x = f.iter_mut().fold(*x, |v, s| s.run(v)));
+            }
+            for n in first..len {
+                let ms = n as f64 * 1000. / self.sr;
+                // The lowest band is the thump and stays as it is.
+                let g = if b == 0 { 0. } else { db(c.snap * snap_at(&SNAP_DB[b - 1], ms)) - 1. };
+                for ch in 0..2 {
+                    let under = if b == 0 { 0. } else { below[pad + n][ch] };
+                    self.shaped[n][ch] += (upto[pad + n][ch] - under) * g;
+                }
+            }
+            std::mem::swap(below, upto);
+        }
+        self.shaped_len = len;
+        self.shaped_for = Some(c);
+    }
+
     pub fn next(&mut self) -> [f64; 2] {
+        if self.c.snap == 0. {
+            return self.raw();
+        }
+        if !self.playing || self.n >= self.shaped_len {
+            self.stop();
+            return [0.; 2];
+        }
+        self.n += 1;
+        self.shaped[self.n - 1]
+    }
+
+    fn raw(&mut self) -> [f64; 2] {
         if !self.playing {
             return [0.; 2];
         }
@@ -329,7 +420,7 @@ mod tests {
     fn it_ends_and_stays_finite_at_every_setting() {
         for sr in [44100., 48000., 96000., 192000.] {
             for tail in [0.4, 1., TAIL_MAX] {
-                let v = hit(sr, Controls { tick_db: 6., thump_db: 6., highs_db: 6., ott: 1.5, tail, width: 1.3, hit_width: 1.3, kick: 2., dip: 2., zap: 1. });
+                let v = hit(sr, Controls { tick_db: 6., thump_db: 6., highs_db: 6., ott: 1.5, tail, width: 1.3, hit_width: 1.3, kick: 2., dip: 2., zap: 1., snap: 0. });
                 assert!(v.iter().flatten().all(|x| x.is_finite() && x.abs() <= 1.3601));
                 let ms = v.len() as f64 * 1000. / sr;
                 assert!((ms - (40. + 314. * tail)).abs() < 2., "{ms}");
@@ -383,6 +474,50 @@ mod tests {
         let b = hit(44100., Controls { dip: 1., ..Default::default() });
         assert_eq!(a[..1540], b[..1540]);
         assert!(a[3000..] != b[3000..]);
+    }
+
+    #[test]
+    fn snap_ends_and_stays_finite_at_every_rate() {
+        for sr in [44100., 48000., 96000., 192000.] {
+            for tail in [0.4, 1., TAIL_MAX] {
+                let mut s = Synth::new(sr);
+                let t = std::time::Instant::now();
+                s.prepare(Controls { tail, kick: 2., zap: 1., snap: 1.5, ..Default::default() });
+                let took = t.elapsed();
+                s.start(Controls { tail, kick: 2., zap: 1., snap: 1.5, ..Default::default() });
+                let mut n = 0;
+                while s.playing() {
+                    let x = s.next();
+                    assert!(x.iter().all(|x| x.is_finite() && x.abs() < 6.));
+                    n += 1;
+                }
+                let ms = n as f64 * 1000. / sr;
+                assert!((ms - (40. + 314. * tail)).abs() < 2., "{ms}");
+                println!("{sr} tail {tail}: prepared in {took:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn snap_keeps_the_zap_and_repeats_exactly() {
+        let c = Controls { kick: 1., zap: 1., hit_width: 0.8, snap: 1., ..Default::default() };
+        let plain = hit(44100., Controls { snap: 0., ..c });
+        let mut s = Synth::new(44100.);
+        let mut play = |s: &mut Synth, c| {
+            s.start(c);
+            let mut v = vec![];
+            while s.playing() {
+                v.push(s.next());
+            }
+            v
+        };
+        let a = play(&mut s, c);
+        let other = play(&mut s, Controls { kick: 0.5, ..c });
+        let b = play(&mut s, c);
+        assert_eq!(a, b);
+        assert!(a != other);
+        assert_eq!(a[..450], plain[..450]);
+        assert!(a.iter().flatten().all(|x| x.is_finite()));
     }
 
     #[test]

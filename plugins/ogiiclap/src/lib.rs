@@ -34,6 +34,8 @@ pub struct OgiiClapParams {
     pub dip: FloatParam,
     #[id = "zap"]
     pub zap: FloatParam,
+    #[id = "snap"]
+    pub snap: FloatParam,
     #[id = "level"]
     pub level: FloatParam,
 }
@@ -55,7 +57,7 @@ fn percent(name: &str, min: f32, max: f32) -> FloatParam {
 impl Default for OgiiClapParams {
     fn default() -> Self {
         OgiiClapParams {
-            editor_state: ViziaState::new(|| (380, 414)),
+            editor_state: ViziaState::new(|| (380, 444)),
             tick: decibels("Tick", -12.0, 6.0),
             thump: decibels("Thump", -12.0, 6.0),
             highs: decibels("Highs", -12.0, 6.0),
@@ -73,6 +75,10 @@ impl Default for OgiiClapParams {
                 .with_step_size(1.0)
                 .with_value_to_string(formatters::v2s_f32_rounded(0)),
             zap: FloatParam::new("Zap", 0.0, FloatRange::Linear { min: 0.0, max: 100.0 })
+                .with_unit(" %")
+                .with_step_size(1.0)
+                .with_value_to_string(formatters::v2s_f32_rounded(0)),
+            snap: FloatParam::new("Snap", 0.0, FloatRange::Linear { min: 0.0, max: 100.0 })
                 .with_unit(" %")
                 .with_step_size(1.0)
                 .with_value_to_string(formatters::v2s_f32_rounded(0)),
@@ -94,6 +100,7 @@ impl OgiiClapParams {
             kick: self.kick.value() as f64 / 100.0,
             dip: self.dip.value() as f64 / 100.0,
             zap: self.zap.value() as f64 / 100.0,
+            snap: self.snap.value() as f64 / 100.0,
         }
     }
 }
@@ -176,6 +183,7 @@ impl Plugin for OgiiClap {
                 row(cx, "Zap", |p| &p.zap);
                 row(cx, "Kick", |p| &p.kick);
                 row(cx, "Dip", |p| &p.dip);
+                row(cx, "Snap", |p| &p.snap);
                 row(cx, "Level", |p| &p.level);
             })
             .class("root")
@@ -202,6 +210,8 @@ impl Plugin for OgiiClap {
 
     fn process(&mut self, buffer: &mut Buffer, _aux: &mut AuxiliaryBuffers, context: &mut impl ProcessContext<Self>) -> ProcessStatus {
         let Some(synth) = &mut self.synth else { return ProcessStatus::Normal };
+        // Before any note, so a changed snap setting is worked out between hits.
+        synth.prepare(self.params.controls());
         let mut event = context.next_event();
         for (n, frame) in buffer.iter_samples().enumerate() {
             while let Some(e) = event {

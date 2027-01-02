@@ -1,0 +1,15 @@
+[package]
+name = "truepeak"
+version = "1.0.0"
+edition = "2021"
+authors = ["OGII"]
+license = "GPL-3.0-or-later"
+description = "Trims only the peaks between samples, down to a ceiling"
+homepage = "https://github.com/olivergib4/nih-plug/tree/master/plugins/truepeak"
+
+[lib]
+crate-type = ["lib", "cdylib"]
+
+[dependencies]
+nih_plug = { path = "../../", features = ["assert_process_allocs"] }
+nih_plug_vizia = { path = "../../nih_plug_vizia" }

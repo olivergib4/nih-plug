@@ -6009,6 +6009,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "truepeak"
+version = "1.0.0"
+dependencies = [
+ "nih_plug",
+ "nih_plug_vizia",
+]
+
+[[package]]
 name = "ttf-parser"
 version = "0.18.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

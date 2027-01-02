@@ -50,6 +50,7 @@ members = [
   "plugins/growlfront",
   "plugins/maxwidth",
   "plugins/ogiiclap",
+  "plugins/truepeak",
   "plugins/budget",
   "plugins/levelmatch",
   "plugins/mixbox",

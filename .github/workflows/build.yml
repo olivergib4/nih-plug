@@ -71,7 +71,7 @@ jobs:
         # package everything that's got en entry in the `bundler.toml` file
         run: |
           # This fork only packages Bloater (crate: onsetguard), Clap Space, Clap Shaper, Budget, Level Match, Mix Box and Growl Front
-          package_args=("-p" "onsetguard" "-p" "clapspace" "-p" "clapshaper" "-p" "budget" "-p" "levelmatch" "-p" "mixbox" "-p" "growlfront" "-p" "maxwidth" "-p" "ogiiclap")
+          package_args=("-p" "onsetguard" "-p" "clapspace" "-p" "clapshaper" "-p" "budget" "-p" "levelmatch" "-p" "mixbox" "-p" "growlfront" "-p" "maxwidth" "-p" "ogiiclap" "-p" "truepeak")
 
           runner_name=${{ matrix.name }}
           if [[ $runner_name = 'macos-universal' ]]; then
